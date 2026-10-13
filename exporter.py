@@ -1,0 +1,188 @@
+"""易收宝只读查询与模板导出，适用于 Windows Python 3.11+。"""
+import argparse
+import copy
+from datetime import datetime
+from decimal import Decimal
+import getpass
+import io
+import json
+import logging
+from pathlib import Path
+import sys
+from zoneinfo import ZoneInfo
+
+import requests
+import xlrd
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.worksheet.table import Table, TableStyleInfo
+
+ROOT = Path(__file__).resolve().parent
+HEADERS = ['交易日期','交易金额','手续费','实际收入金额','支出金额','余额','交易通道','客户备注1','平台流水号','第三方支付流水号','交易时间']
+
+class LoginExpired(Exception):
+    pass
+
+def atomic_json(path, value):
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
+    tmp.replace(path)
+
+def today_params(config, day):
+    params = copy.deepcopy(config['params'])
+    stamp = day.replace('-', '')
+    params.update(startDateTime=stamp+'000000', endDateTime=stamp+'235959',
+                  timeValue=[stamp+'000000', stamp+'235959'], sumTimeType='1',
+                  orderBy='transDatetime', desc=True)
+    return params
+
+def check_json(data):
+    head = data.get('head', {})
+    body = data.get('body', data)
+    if head.get('H_STATUS') == 'GW.005' or str(body.get('code')) in {'110000','120000'}:
+        raise LoginExpired('登录会话已过期，请运行update-login.bat')
+    if head.get('H_STATUS', '000000') not in {'000000',''} or body.get('code') != '00':
+        raise RuntimeError('接口返回错误：'+str(head.get('H_STATUS', ''))+' / '+str(body.get('code', '')))
+    return body
+
+def post(client, config, route, body):
+    r = client.post(config['base_url']+'/'+route, json=body, timeout=config.get('timeout_seconds',30))
+    if r.status_code in {401,403}:
+        raise LoginExpired('登录认证失效或权限被拒绝，请重新登录确认')
+    r.raise_for_status()
+    refreshed=r.headers.get('X-GW-SESSION-ID')
+    if refreshed:
+        client.headers['X-GW-SESSION-ID']=refreshed
+        atomic_json(ROOT/'auth.json',{'session_id':refreshed})
+    return r
+
+def list_all(client, config, params):
+    rows = []; page = 1; total = None
+    while True:
+        body = check_json(post(client,config,'list',{'pageNo':page,'pageSize':100,'params':params}).json())
+        result = body['data']['transFlwPage']
+        count = int(result['total'])
+        if total is not None and total != count:
+            raise RuntimeError('分页期间记录数发生变化，下次检查重试')
+        total = count
+        batch = result['rows']; rows.extend(batch)
+        if len(rows) >= total: break
+        if not batch: raise RuntimeError('查询分页不完整')
+        page += 1
+        if page > 10000: raise RuntimeError('分页数量超出限制')
+    ids = [str(r['outTradeId']) for r in rows]
+    if len(rows) != total or len(set(ids)) != total:
+        raise RuntimeError('查询存在重复或缺失记录，下次检查重试')
+    return set(ids)
+
+def read_export(content):
+    if not content.startswith(bytes.fromhex('d0cf11e0a1b11ae1')):
+        try: check_json(json.loads(content))
+        except (ValueError, UnicodeDecodeError): pass
+        raise RuntimeError('导出接口未返回 Excel 文件')
+    sheet = xlrd.open_workbook(file_contents=content).sheet_by_index(0)
+    for i in range(min(10,sheet.nrows)):
+        header = sheet.row_values(i)
+        if '交易日期' in header and '平台流水号' in header:
+            return [dict(zip(header,sheet.row_values(n))) for n in range(i+1,sheet.nrows)
+                    if sheet.cell_value(n,header.index('平台流水号'))]
+    raise RuntimeError('导出文件缺少交易字段')
+
+def make_workbook(rows, target):
+    parsed = []
+    for row in rows:
+        dt = datetime.strptime(str(row['交易日期']).replace('/','.').replace('-','.')+' '+str(row['交易时间']), '%Y.%m.%d %H:%M:%S')
+        nums = [None if row[k] in ('', '-', None) else float(Decimal(str(row[k]).replace(',','')))
+                for k in ['交易金额','手续费','实际收入金额']]
+        channel = {'微信':'微信支付','银行卡':'银行卡消费'}.get(row['交易通道'],row['交易通道'])
+        kind = str(row['交易类型'])
+        if '撤销' in kind: channel += '撤销'
+        elif '退款' in kind: channel += '退款'
+        parsed.append([dt.date(),*nums,None,None,channel,str(row.get('客户备注1','')),
+                       str(row['平台流水号']),str(row['第三方支付流水号']),dt])
+    parsed.sort(key=lambda r:r[-1])
+    wb=Workbook(); sh=wb.active; sh.title='交易明细'; sh.append(HEADERS)
+    for row in parsed: sh.append(row)
+    line=Side(style='thin',color='BCC8DB')
+    for row in sh:
+        for cell in row:
+            cell.font=Font(name='Arial',size=11)
+            cell.border=Border(left=line,right=line,top=line,bottom=line)
+            cell.alignment=Alignment(vertical='center')
+            if cell.column==8 and cell.row>1: cell.fill=PatternFill('solid',fgColor='FAF9D2')
+        sh.row_dimensions[row[0].row].height=24
+    for c in sh[1]:
+        c.font=Font(name='Arial',size=12,bold=True)
+        c.fill=PatternFill('solid',fgColor='BFBFBF')
+        c.alignment=Alignment(horizontal='center',vertical='center')
+    for row in sh.iter_rows(min_row=2):
+        row[0].number_format='yyyy/mm/dd'
+        row[10].number_format='yyyy/mm/dd hh:mm:ss'
+        for c in row[1:6]: c.number_format='#,##0.00'; c.alignment=Alignment(horizontal='right',vertical='center')
+        for c in row[8:10]:
+            c.data_type='s';c.number_format='@'
+        # 外部备注按文本保存，防止被 Excel 当作公式执行。
+        row[7].data_type='s'
+    for col,width in zip('ABCDEFGHIJK',[16,17,14,21,15,14,20,30,43,39,30]): sh.column_dimensions[col].width=width
+    sh.freeze_panes='A2';sh.sheet_view.showGridLines=False
+    if parsed:
+        table=Table(displayName='TransactionDetail',ref=f'A1:K{len(parsed)+1}')
+        table.tableStyleInfo=TableStyleInfo(name='TableStyleLight1',showRowStripes=False)
+        sh.add_table(table)
+    temp=target.with_suffix('.tmp.xlsx');wb.save(temp);temp.replace(target)
+    return {r[8] for r in parsed}
+
+def run_once(config):
+    now=datetime.now(ZoneInfo('Asia/Shanghai')); day=now.strftime('%Y-%m-%d')
+    auth_path=ROOT/'auth.json'
+    if not auth_path.exists(): raise LoginExpired('尚未配置会话，请运行update-login.bat')
+    auth=json.loads(auth_path.read_text(encoding='utf-8'))
+    client=requests.Session()
+    client.headers.update({'X-GW-APP-ID':'1004','X-GW-APP-MAIN-ID':'1004','X-GW-SESSION-ID':auth['session_id'],
+                           'Content-Type':'application/json; charset=UTF-8'})
+    params=today_params(config,day)
+    ids=list_all(client,config,params)
+    state_path=ROOT/'state.json'
+    state=json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else {}
+    previous=set(state.get('ids',[])) if state.get('day')==day else set()
+    if not ids or (state.get('day')==day and not ids-previous):
+        logging.info('无新增交易，当天共%d条',len(ids));return '没有新增交易'
+    # 与网页“全选所有”一致：False 表示排除空列表，即导出所有匹配记录。
+    export_params=copy.deepcopy(params);export_params.update(selectFlag=False,outTradeIdList=[])
+    rows=read_export(post(client,config,'export',export_params).content)
+    exported_ids={str(r['平台流水号']) for r in rows}
+    if len(rows)!=len(exported_ids) or not ids.issubset(exported_ids):
+        raise RuntimeError('导出记录缺失或重复，本次不更新已处理状态')
+    folder=ROOT/config.get('output_dir','exports')/day;folder.mkdir(parents=True,exist_ok=True)
+    target=folder/('交易明细-'+now.strftime('%Y%m%d-%H%M%S')+'.xlsx')
+    saved_ids=make_workbook(rows,target)
+    atomic_json(state_path,{'day':day,'ids':sorted(saved_ids),'last_export':str(target),'exported_at':now.isoformat()})
+    logging.info('已导出%d条完整记录：%s',len(rows),target.name)
+    return f'已导出{len(rows)}条：{target}'
+
+def main():
+    parser=argparse.ArgumentParser();parser.add_argument('--setup',action='store_true');args=parser.parse_args()
+    if args.setup:
+        print('在目标 Windows 电脑登录易收宝，F12 → Network → 查询 → transDetail/list → Request Headers。')
+        session=getpass.getpass('粘贴 X-GW-SESSION-ID（输入不显示）：').strip()
+        if not session: raise SystemExit('会话值不能为空')
+        atomic_json(ROOT/'auth.json',{'session_id':session})
+        print('会话已更新；下次检查会自动继续。');return 0
+    logging.basicConfig(filename=ROOT/'运行日志.log',level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s',encoding='utf-8')
+    lock=open(ROOT/'运行锁','a+b')
+    if sys.platform=='win32':
+        import msvcrt
+        lock.seek(0);lock.write(b'0');lock.flush();lock.seek(0)
+        try: msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+        except OSError: return 0
+    try:
+        config=json.loads((ROOT/'config.json').read_text(encoding='utf-8'))
+        message=run_once(config); status='正常';code=0
+    except LoginExpired as e: message=str(e);status='等待重新登录';code=2;logging.warning(message)
+    except Exception as e:
+        # 不记录请求头、凭证或响应原文。
+        message='检查失败：'+type(e).__name__;status='失败';code=1;logging.error(message)
+    atomic_json(ROOT/'运行状态.json',{'status':status,'message':message,'checked_at':datetime.now().isoformat(timespec='seconds')})
+    print(message);lock.close();return code
+
+if __name__=='__main__': sys.exit(main())
