@@ -1,0 +1,6 @@
+requests>=2.32,<3
+openpyxl>=3.1,<4
+xlrd>=2.0,<3
+tzdata>=2025.1
+playwright>=1.50,<2
+pyinstaller>=6,<7
