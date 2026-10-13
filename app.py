@@ -1,0 +1,179 @@
+import json
+import logging
+import os
+from pathlib import Path
+import queue
+import threading
+import time
+import tkinter as tk
+from tkinter import messagebox, ttk
+from urllib.parse import urlsplit
+
+from playwright.sync_api import sync_playwright
+import exporter
+
+LOGIN = 'https://aapw.nbcb.com.cn/ipayPcView/#/login'
+ROOT = Path(os.environ.get('LOCALAPPDATA',str(Path.home()))) / 'YiShouBaoExporter'
+ROOT.mkdir(parents=True,exist_ok=True)
+EXPORTS = Path.home() / 'Documents' / '易收宝导出'
+exporter.ROOT = ROOT
+
+def parse_capture(url, headers, payload, response):
+    """只接收本银行成功的查询响应，绝不把密码或验证码写入文件。"""
+    u=urlsplit(url)
+    if u.scheme!='https' or u.hostname!='aapw.nbcb.com.cn' or u.path!='/ipayPcView/api/pc/transDetail/list':
+        return None
+    body=exporter.check_json(response)
+    if 'transFlwPage' not in body.get('data',{}): return None
+    session=headers.get('x-gw-session-id','')
+    if not session or not isinstance(payload,dict) or not isinstance(payload.get('params'),dict): return None
+    return session, {'base_url':'https://aapw.nbcb.com.cn/ipayPcView/api/pc/transDetail',
+                     'params':payload['params'],'output_dir':str(EXPORTS),'timeout_seconds':30}
+
+def scope(config):
+    p=dict(config['params'])
+    for k in ['startDateTime','endDateTime','timeValue','sumTimeType','desc','orderBy']: p.pop(k,None)
+    return p
+
+def validate_interval(value):
+    minutes=float(value)
+    if not 1 <= minutes <= 1440:
+        raise ValueError('检测间隔必须在1到1440分钟之间')
+    return minutes
+
+def load_interval():
+    try:return validate_interval(json.loads((ROOT/'settings.json').read_text(encoding='utf-8'))['interval_minutes'])
+    except (OSError,ValueError,KeyError,TypeError):return 10.0
+
+class Worker(threading.Thread):
+    def __init__(self, commands, events):
+        super().__init__(daemon=True);self.commands=commands;self.events=events
+        self.monitoring=False;self.next_check=0;self.context=None
+        self.interval_minutes=load_interval()
+    def emit(self,message):self.events.put(message)
+    def captured(self,response):
+        try:
+            if '/pc/transDetail/list' not in response.url:return
+            request=response.request
+            headers=request.all_headers()
+            refreshed=response.all_headers().get('x-gw-session-id')
+            if refreshed:headers['x-gw-session-id']=refreshed
+            result=parse_capture(response.url,headers,request.post_data_json,response.json())
+            if result is None:return
+            session,config=result
+            cfg_path=ROOT/'config.json';state=ROOT/'state.json'
+            if cfg_path.exists() and scope(json.loads(cfg_path.read_text(encoding='utf-8')))!=scope(config):
+                state.unlink(missing_ok=True)
+            exporter.atomic_json(ROOT/'auth.json',{'session_id':session})
+            exporter.atomic_json(cfg_path,config)
+            self.emit('登录和查询范围已获取。可以开始监测。')
+        except exporter.LoginExpired:
+            self.emit('登录已过期，请在浏览器重新登录。')
+        except Exception:
+            self.emit('未能读取查询信息，请登录后在交易明细点击“查询”。')
+    def open_login(self,p):
+        if self.context:
+            try:
+                page=self.context.pages[0] if self.context.pages else self.context.new_page()
+                page.bring_to_front();page.goto(LOGIN);return
+            except Exception:
+                try:self.context.close()
+                except Exception:pass
+                self.context=None
+        self.context=p.chromium.launch_persistent_context(str(ROOT/'browser-profile'),channel='msedge',headless=False)
+        self.context.on('response',self.captured)
+        page=self.context.pages[0] if self.context.pages else self.context.new_page()
+        page.goto(LOGIN)
+        self.emit('请在 Edge 完成登录和验证码，进入交易明细，确认筛选范围后点击“查询”。')
+    def check(self):
+        try:
+            cfg=json.loads((ROOT/'config.json').read_text(encoding='utf-8'))
+            self.emit('正在检查当天全部交易…')
+            result=exporter.run_once(cfg)
+            self.emit(result+'\n下次检查：'+time.strftime('%H:%M:%S',time.localtime(time.time()+self.interval_minutes*60)))
+        except (exporter.LoginExpired,FileNotFoundError):
+            self.monitoring=False
+            self.emit('监测已暂停：请点击“登录”，完成验证并查询，然后重新开始监测。')
+        except Exception as e:
+            logging.error('检查失败：%s',type(e).__name__)
+            self.emit('本次检查失败（'+type(e).__name__+'），没有更新已处理记录，将按设置的间隔重试。')
+        finally:self.next_check=time.monotonic()+self.interval_minutes*60
+    def run(self):
+        try:
+            with sync_playwright() as p:
+                while True:
+                    try:cmd=self.commands.get_nowait()
+                    except queue.Empty:cmd=None
+                    if cmd=='quit':break
+                    if isinstance(cmd,tuple) and cmd[0]=='interval':
+                        self.interval_minutes=validate_interval(cmd[1])
+                        exporter.atomic_json(ROOT/'settings.json',{'interval_minutes':self.interval_minutes})
+                        self.next_check=time.monotonic()+self.interval_minutes*60
+                        self.emit(f'检测间隔已保存为{self.interval_minutes:g}分钟。'+('下次检查从现在起计时。' if self.monitoring else ''))
+                        continue
+                    if cmd=='login':
+                        self.monitoring=False
+                        try:self.open_login(p)
+                        except Exception as e:
+                            logging.error('打开 Edge 失败：%s',type(e).__name__)
+                            self.emit('无法打开 Edge。请确认已安装 Microsoft Edge，并关闭另一个本工具窗口。')
+                    elif cmd in ('start','once'):
+                        if cmd=='start':self.monitoring=True
+                        self.check()
+                    elif cmd=='stop':self.monitoring=False;self.emit('已停止监测。')
+                    if self.monitoring and time.monotonic()>=self.next_check:self.check()
+                    if self.context:
+                        try:
+                            pages=self.context.pages
+                            if pages:pages[0].wait_for_timeout(200)
+                            else:self.context=None
+                        except Exception:self.context=None
+                    else:time.sleep(.2)
+                if self.context:
+                    try:self.context.close()
+                    except Exception:pass
+        except Exception as e:
+            self.emit('程序组件启动失败：'+type(e).__name__)
+
+def main():
+    lock=open(ROOT/'窗口锁','a+b')
+    if os.name=='nt':
+        import msvcrt
+        lock.seek(0);lock.write(b'0');lock.flush();lock.seek(0)
+        try:msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+        except OSError:
+            messagebox.showinfo('易收宝导出','程序已经打开，请使用现有窗口。');return
+    logging.basicConfig(filename=ROOT/'运行日志.log',level=logging.INFO,encoding='utf-8',format='%(asctime)s %(levelname)s %(message)s')
+    window=tk.Tk();window.title('易收宝自动导出');window.geometry('650x390');window.minsize(650,390)
+    panel=ttk.Frame(window,padding=20);panel.pack(fill='both',expand=True)
+    ttk.Label(panel,text='发现新增交易，导出当天完整列表',font=('Microsoft YaHei',13)).pack(anchor='w',pady=(0,14))
+    commands=queue.Queue();events=queue.Queue();worker=Worker(commands,events);worker.start()
+    interval_row=ttk.Frame(panel);interval_row.pack(fill='x',pady=(0,14))
+    ttk.Label(interval_row,text='检测间隔（分钟）：').pack(side='left')
+    interval=tk.StringVar(value=f'{load_interval():g}')
+    ttk.Spinbox(interval_row,from_=1,to=1440,textvariable=interval,width=8).pack(side='left',padx=8)
+    def save_interval():
+        try:minutes=validate_interval(interval.get())
+        except (ValueError,TypeError):messagebox.showerror('输入错误','请输入1到1440之间的分钟数。');return
+        commands.put(('interval',minutes))
+    ttk.Button(interval_row,text='保存间隔',command=save_interval).pack(side='left')
+    buttons=ttk.Frame(panel);buttons.pack(fill='x')
+    for label,cmd in [('登录','login'),('开始监测','start'),('立即检查','once'),('停止监测','stop')]:
+        ttk.Button(buttons,text=label,command=lambda c=cmd:commands.put(c)).pack(side='left',padx=(0,8))
+    status=tk.StringVar(value='先点击“登录”。无需复制 Cookie 或会话值。')
+    ttk.Label(panel,textvariable=status,wraplength=570,justify='left').pack(anchor='w',pady=20)
+    ttk.Label(panel,text='导出目录：'+str(EXPORTS),wraplength=570).pack(anchor='w')
+    def open_folder():
+        EXPORTS.mkdir(parents=True,exist_ok=True);os.startfile(EXPORTS)
+    ttk.Button(panel,text='打开导出目录',command=open_folder).pack(anchor='w',pady=10)
+    ttk.Label(panel,text='保持程序运行；可最小化。关闭窗口会停止监测。\n登录过期需重新完成验证码；电脑休眠时不能检查。').pack(anchor='w')
+    def poll():
+        try:
+            while True:status.set(events.get_nowait())
+        except queue.Empty:pass
+        window.after(200,poll)
+    def close():
+        commands.put('quit');window.destroy()
+    window.protocol('WM_DELETE_WINDOW',close);poll();window.mainloop()
+
+if __name__=='__main__':main()
