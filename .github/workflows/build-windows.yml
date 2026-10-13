@@ -1,0 +1,40 @@
+name: Build Windows EXE
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - app.py
+      - exporter.py
+      - requirements.txt
+      - .github/workflows/build-windows.yml
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install -r requirements.txt
+      - run: python -m compileall -q app.py exporter.py
+      - run: python -c "import app; assert app.validate_interval('5') == 5; assert app.validate_interval('30') == 30"
+      - run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name YiShouBao --collect-all playwright --collect-all tzdata app.py
+      - shell: pwsh
+        run: |
+          if (!(Test-Path dist/YiShouBao.exe)) { throw 'EXE missing' }
+          $app = Start-Process dist/YiShouBao.exe -PassThru
+          Start-Sleep -Seconds 15
+          if ($app.HasExited) { throw "EXE exited during startup, code $($app.ExitCode)" }
+          Stop-Process -Id $app.Id -Force
+          Get-FileHash dist/YiShouBao.exe -Algorithm SHA256 | Format-List | Out-File dist/SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YiShouBao-Windows-x64
+          path: |
+            dist/YiShouBao.exe
+            dist/SHA256.txt
+          if-no-files-found: error
+          retention-days: 14
