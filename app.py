@@ -1,4 +1,5 @@
 import json
+import base64
 import logging
 import os
 from pathlib import Path
@@ -45,6 +46,37 @@ def load_interval():
     try:return validate_interval(json.loads((ROOT/'settings.json').read_text(encoding='utf-8'))['interval_minutes'])
     except (OSError,ValueError,KeyError,TypeError):return 10.0
 
+class BrowserClient:
+    """在已登录的 Edge 中发送请求，使用浏览器证书与网络配置。"""
+    def __init__(self,page):self.page=page;self.headers={}
+    def post(self,url,json,timeout):
+        import requests
+        target=urlsplit(url)
+        current=urlsplit(self.page.url)
+        if target.scheme!='https' or target.hostname!='aapw.nbcb.com.cn' or current.hostname!=target.hostname:
+            raise RuntimeError('请先在程序打开的 Edge 中登录易收宝')
+        result=self.page.evaluate('''async (args) => {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), args.timeoutMs);
+            try {
+                const response = await fetch(args.url, {
+                    method: 'POST', headers: args.headers,
+                    body: JSON.stringify(args.body), credentials: 'include',
+                    signal: controller.signal
+                });
+                const bytes = new Uint8Array(await response.arrayBuffer());
+                let binary = '';
+                for (let i = 0; i < bytes.length; i += 32768)
+                    binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
+                return {status: response.status, headers: Object.fromEntries(response.headers),
+                        data: btoa(binary)};
+            } finally { clearTimeout(timer); }
+        }''',{'url':url,'headers':self.headers,'body':json,'timeoutMs':timeout*1000})
+        response=requests.Response();response.status_code=result['status'];response.url=url
+        response.headers.update(result['headers']);response._content=base64.b64decode(result['data'],validate=True)
+        response.encoding='utf-8'
+        return response
+
 class Worker(threading.Thread):
     def __init__(self, commands, events):
         super().__init__(daemon=True);self.commands=commands;self.events=events
@@ -88,8 +120,12 @@ class Worker(threading.Thread):
     def check(self):
         try:
             cfg=json.loads((ROOT/'config.json').read_text(encoding='utf-8'))
+            if not self.context or not self.context.pages:
+                raise exporter.LoginExpired('请保持程序打开的 Edge 浏览器运行')
+            pages=[p for p in self.context.pages if urlsplit(p.url).hostname=='aapw.nbcb.com.cn']
+            if not pages:raise exporter.LoginExpired('请在程序打开的 Edge 中重新登录')
             self.emit('正在检查当天全部交易…')
-            result=exporter.run_once(cfg)
+            result=exporter.run_once(cfg,BrowserClient(pages[0]))
             self.emit(result+'\n下次检查：'+time.strftime('%H:%M:%S',time.localtime(time.time()+self.interval_minutes*60)))
         except (exporter.LoginExpired,FileNotFoundError):
             self.monitoring=False
@@ -144,7 +180,7 @@ def main():
         except OSError:
             messagebox.showinfo('易收宝导出','程序已经打开，请使用现有窗口。');return
     logging.basicConfig(filename=ROOT/'运行日志.log',level=logging.INFO,encoding='utf-8',format='%(asctime)s %(levelname)s %(message)s')
-    window=tk.Tk();window.title('易收宝自动导出');window.geometry('650x390');window.minsize(650,390)
+    window=tk.Tk();window.title('易收宝自动导出 v1.1');window.geometry('650x390');window.minsize(650,390)
     panel=ttk.Frame(window,padding=20);panel.pack(fill='both',expand=True)
     ttk.Label(panel,text='发现新增交易，导出当天完整列表',font=('Microsoft YaHei',13)).pack(anchor='w',pady=(0,14))
     commands=queue.Queue();events=queue.Queue();worker=Worker(commands,events);worker.start()
