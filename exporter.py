@@ -23,6 +23,15 @@ HEADERS = ['交易日期','交易金额','手续费','实际收入金额','支�
 class LoginExpired(Exception):
     pass
 
+class DataSchemaError(Exception):
+    pass
+
+def required(mapping,key,stage):
+    if not isinstance(mapping,dict) or key not in mapping:
+        keys=', '.join(str(k) for k in mapping) if isinstance(mapping,dict) else type(mapping).__name__
+        raise DataSchemaError(f'{stage}缺少字段「{key}」；可用字段：{keys}')
+    return mapping[key]
+
 def atomic_json(path, value):
     tmp = path.with_suffix('.tmp')
     tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -70,17 +79,20 @@ def list_all(client, config, params):
     rows = []; page = 1; total = None
     while True:
         body = check_json(post(client,config,'list',{'pageNo':page,'pageSize':100,'params':params}).json())
-        result = body['data']['transFlwPage']
-        count = int(result['total'])
+        result = required(required(body,'data','查询响应'),'transFlwPage','查询数据')
+        count = int(required(result,'total','查询分页'))
         if total is not None and total != count:
             raise RuntimeError('分页期间记录数发生变化，下次检查重试')
         total = count
-        batch = result['rows']; rows.extend(batch)
+        batch = result.get('rows',[]) if count==0 else required(result,'rows','查询分页')
+        if batch is None and count==0:batch=[]
+        if not isinstance(batch,list):raise DataSchemaError('查询分页字段「rows」不是列表')
+        rows.extend(batch)
         if len(rows) >= total: break
         if not batch: raise RuntimeError('查询分页不完整')
         page += 1
         if page > 10000: raise RuntimeError('分页数量超出限制')
-    ids = [str(r['outTradeId']) for r in rows]
+    ids = [str(required(r,'outTradeId','交易记录')) for r in rows]
     if len(rows) != total or len(set(ids)) != total:
         raise RuntimeError('查询存在重复或缺失记录，下次检查重试')
     return set(ids)
@@ -92,7 +104,7 @@ def read_export(content):
         raise RuntimeError('导出接口未返回 Excel 文件')
     sheet = xlrd.open_workbook(file_contents=content).sheet_by_index(0)
     for i in range(min(10,sheet.nrows)):
-        header = sheet.row_values(i)
+        header = [str(v).strip().lstrip('\ufeff') for v in sheet.row_values(i)]
         if '交易日期' in header and '平台流水号' in header:
             return [dict(zip(header,sheet.row_values(n))) for n in range(i+1,sheet.nrows)
                     if sheet.cell_value(n,header.index('平台流水号'))]
@@ -101,6 +113,8 @@ def read_export(content):
 def make_workbook(rows, target):
     parsed = []
     for row in rows:
+        for key in ['交易日期','交易时间','交易类型','交易通道','交易金额','手续费','实际收入金额','平台流水号','第三方支付流水号']:
+            required(row,key,'导出表格')
         dt = datetime.strptime(str(row['交易日期']).replace('/','.').replace('-','.')+' '+str(row['交易时间']), '%Y.%m.%d %H:%M:%S')
         nums = [None if row[k] in ('', '-', None) else float(Decimal(str(row[k]).replace(',','')))
                 for k in ['交易金额','手续费','实际收入金额']]
@@ -147,6 +161,7 @@ def run_once(config, client=None, on_report=None):
     auth_path=ROOT/'auth.json'
     if not auth_path.exists(): raise LoginExpired('尚未配置会话，请运行update-login.bat')
     auth=json.loads(auth_path.read_text(encoding='utf-8'))
+    if not auth.get('session_id'):raise LoginExpired('缺少登录会话，请重新登录并查询')
     if client is None: client=requests.Session()
     client.headers.update({'X-GW-APP-ID':'1004','X-GW-APP-MAIN-ID':'1004','X-GW-SESSION-ID':auth['session_id'],
                            'Content-Type':'application/json; charset=UTF-8'})
