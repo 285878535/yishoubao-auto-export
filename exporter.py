@@ -34,7 +34,17 @@ def today_params(config, day):
     params.update(startDateTime=stamp+'000000', endDateTime=stamp+'235959',
                   timeValue=[stamp+'000000', stamp+'235959'], sumTimeType='1',
                   orderBy='transDatetime', desc=True)
+    selected=config.get('time_range')
+    if selected:
+        start,end=validate_range(selected['start'],selected['end'])
+        a=start.strftime('%Y%m%d%H%M%S');b=end.strftime('%Y%m%d%H%M%S')
+        params.update(startDateTime=a,endDateTime=b,timeValue=[a,b],sumTimeType='')
     return params
+
+def validate_range(start,end):
+    a=datetime.strptime(start,'%Y/%m/%d %H:%M:%S');b=datetime.strptime(end,'%Y/%m/%d %H:%M:%S')
+    if a>b:raise ValueError('开始时间不能晚于结束时间')
+    return a,b
 
 def check_json(data):
     head = data.get('head', {})
@@ -141,16 +151,18 @@ def run_once(config, client=None, on_report=None):
     client.headers.update({'X-GW-APP-ID':'1004','X-GW-APP-MAIN-ID':'1004','X-GW-SESSION-ID':auth['session_id'],
                            'Content-Type':'application/json; charset=UTF-8'})
     params=today_params(config,day)
+    range_key=params['startDateTime']+'_'+params['endDateTime']
     ids=list_all(client,config,params)
     state_path=ROOT/'state.json'
     state=json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else {}
-    if state.get('day')!=day:state={}
-    previous=set(state.get('ids',[])) if state.get('day')==day else set()
-    previous_check=set(state.get('checked_ids',state.get('ids',[]))) if state.get('day')==day else set()
+    if state.get('range_key')!=range_key:state={}
+    previous=set(state.get('ids',[]))
+    previous_check=set(state.get('checked_ids',state.get('ids',[])))
     checked_new=len(ids-previous_check)
-    folder=ROOT/config.get('output_dir','exports')/day
-    if not ids or (state.get('day')==day and not ids-previous):
-        state.update(day=day,checked_ids=sorted(ids))
+    folder_name=day if not config.get('time_range') else params['startDateTime']+'_'+params['endDateTime']
+    folder=ROOT/config.get('output_dir','exports')/folder_name
+    if not ids or (state.get('range_key')==range_key and not ids-previous):
+        state.update(day=day,range_key=range_key,checked_ids=sorted(ids))
         atomic_json(state_path,state)
         if on_report:on_report({'total':len(ids),'new':checked_new,'result':'无新增，无需导出','directory':str(folder)})
         logging.info('无新增交易，当天共%d条',len(ids));return '没有新增交易'
@@ -163,7 +175,7 @@ def run_once(config, client=None, on_report=None):
     folder.mkdir(parents=True,exist_ok=True)
     target=folder/('交易明细-'+now.strftime('%Y%m%d-%H%M%S')+'.xlsx')
     saved_ids=make_workbook(rows,target)
-    atomic_json(state_path,{'day':day,'ids':sorted(saved_ids),'checked_ids':sorted(saved_ids),'last_export':str(target),'exported_at':now.isoformat()})
+    atomic_json(state_path,{'day':day,'range_key':range_key,'ids':sorted(saved_ids),'checked_ids':sorted(saved_ids),'last_export':str(target),'exported_at':now.isoformat()})
     if on_report:on_report({'total':len(rows),'new':len(saved_ids-previous_check),'result':'已导出完整列表','directory':str(folder)})
     logging.info('已导出%d条完整记录：%s',len(rows),target.name)
     return f'已导出{len(rows)}条：{target}'
