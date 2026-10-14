@@ -192,9 +192,12 @@ class Worker(threading.Thread):
             self.report({'total':'—','new':'—','result':'暂停：需要重新登录','directory':str(EXPORTS)})
             self.emit('监测已暂停：请点击“登录”，完成验证并查询，然后重新开始监测。')
         except Exception as e:
-            logging.error('检查失败：%s',type(e).__name__)
-            self.report({'total':'—','new':'—','result':'检查失败：'+type(e).__name__,'directory':str(EXPORTS)})
-            self.emit('本次检查失败（'+type(e).__name__+'），没有更新已处理记录，将按设置的间隔重试。')
+            if isinstance(e,exporter.DataSchemaError):detail=str(e)
+            elif isinstance(e,KeyError):detail='程序读取字段缺失：'+str(e.args[0])
+            else:detail=type(e).__name__
+            logging.exception('检查失败：%s',detail)
+            self.report({'total':'—','new':'—','result':'检查失败：'+detail,'directory':str(EXPORTS)})
+            self.emit('本次检查失败：'+detail+'\n未更新已处理记录。')
         finally:
             next_text=self.schedule_next()
             if result is not None:
@@ -260,7 +263,7 @@ def main():
         except OSError:
             messagebox.showinfo('易收宝导出','程序已经打开，请使用现有窗口。');return
     logging.basicConfig(filename=ROOT/'运行日志.log',level=logging.INFO,encoding='utf-8',format='%(asctime)s %(levelname)s %(message)s')
-    window=tk.Tk();window.title('易收宝自动导出 v1.5');window.geometry('800x680');window.minsize(800,680)
+    window=tk.Tk();window.title('易收宝自动导出 v1.6');window.geometry('800x720');window.minsize(800,720)
     panel=ttk.Frame(window,padding=14);panel.pack(fill='both',expand=True)
     ttk.Label(panel,text='发现新增交易，导出所选时间范围完整列表',font=('Microsoft YaHei',13)).pack(anchor='w',pady=(0,14))
     commands=queue.Queue();events=queue.Queue();worker=Worker(commands,events);worker.start()
