@@ -132,7 +132,7 @@ def make_workbook(rows, target):
     temp=target.with_suffix('.tmp.xlsx');wb.save(temp);temp.replace(target)
     return {r[8] for r in parsed}
 
-def run_once(config, client=None):
+def run_once(config, client=None, on_report=None):
     now=datetime.now(ZoneInfo('Asia/Shanghai')); day=now.strftime('%Y-%m-%d')
     auth_path=ROOT/'auth.json'
     if not auth_path.exists(): raise LoginExpired('尚未配置会话，请运行update-login.bat')
@@ -144,8 +144,15 @@ def run_once(config, client=None):
     ids=list_all(client,config,params)
     state_path=ROOT/'state.json'
     state=json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else {}
+    if state.get('day')!=day:state={}
     previous=set(state.get('ids',[])) if state.get('day')==day else set()
+    previous_check=set(state.get('checked_ids',state.get('ids',[]))) if state.get('day')==day else set()
+    checked_new=len(ids-previous_check)
+    folder=ROOT/config.get('output_dir','exports')/day
     if not ids or (state.get('day')==day and not ids-previous):
+        state.update(day=day,checked_ids=sorted(ids))
+        atomic_json(state_path,state)
+        if on_report:on_report({'total':len(ids),'new':checked_new,'result':'无新增，无需导出','directory':str(folder)})
         logging.info('无新增交易，当天共%d条',len(ids));return '没有新增交易'
     # 与网页“全选所有”一致：False 表示排除空列表，即导出所有匹配记录。
     export_params=copy.deepcopy(params);export_params.update(selectFlag=False,outTradeIdList=[])
@@ -153,10 +160,11 @@ def run_once(config, client=None):
     exported_ids={str(r['平台流水号']) for r in rows}
     if len(rows)!=len(exported_ids) or not ids.issubset(exported_ids):
         raise RuntimeError('导出记录缺失或重复，本次不更新已处理状态')
-    folder=ROOT/config.get('output_dir','exports')/day;folder.mkdir(parents=True,exist_ok=True)
+    folder.mkdir(parents=True,exist_ok=True)
     target=folder/('交易明细-'+now.strftime('%Y%m%d-%H%M%S')+'.xlsx')
     saved_ids=make_workbook(rows,target)
-    atomic_json(state_path,{'day':day,'ids':sorted(saved_ids),'last_export':str(target),'exported_at':now.isoformat()})
+    atomic_json(state_path,{'day':day,'ids':sorted(saved_ids),'checked_ids':sorted(saved_ids),'last_export':str(target),'exported_at':now.isoformat()})
+    if on_report:on_report({'total':len(rows),'new':len(saved_ids-previous_check),'result':'已导出完整列表','directory':str(folder)})
     logging.info('已导出%d条完整记录：%s',len(rows),target.name)
     return f'已导出{len(rows)}条：{target}'
 
