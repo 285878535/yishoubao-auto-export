@@ -1,6 +1,8 @@
 import json
 import base64
 import calendar
+import random
+from datetime import timedelta
 import logging
 import os
 from pathlib import Path
@@ -47,6 +49,28 @@ def load_interval():
     try:return validate_interval(json.loads((ROOT/'settings.json').read_text(encoding='utf-8'))['interval_minutes'])
     except (OSError,ValueError,KeyError,TypeError):return 10.0
 
+def validate_intervals(minimum,maximum):
+    low=validate_interval(minimum);high=validate_interval(maximum)
+    if low>high:raise ValueError('最小间隔不能大于最大间隔')
+    return low,high
+
+def load_intervals():
+    data=load_settings()
+    try:return validate_intervals(data.get('interval_min',data.get('interval_minutes',10)),data.get('interval_max',data.get('interval_minutes',10)))
+    except (ValueError,TypeError):return 10.0,10.0
+
+def next_schedule(minimum,maximum,today_mode,now=None,draw=None):
+    low,high=validate_intervals(minimum,maximum)
+    zone=exporter.ZoneInfo('Asia/Shanghai')
+    now=now or exporter.datetime.now(zone)
+    now=now.replace(tzinfo=zone) if now.tzinfo is None else now.astimezone(zone)
+    minutes=(draw or random.uniform)(low,high)
+    target=now+timedelta(minutes=minutes)
+    midnight=(now+timedelta(days=1)).replace(hour=0,minute=0,second=0,microsecond=0)
+    at_midnight=today_mode and target>=midnight
+    if at_midnight:target=midnight
+    return max(0,(target-now).total_seconds()),target,at_midnight,minutes
+
 def load_settings():
     try:return json.loads((ROOT/'settings.json').read_text(encoding='utf-8'))
     except (OSError,ValueError):return {}
@@ -89,10 +113,15 @@ class Worker(threading.Thread):
     def __init__(self, commands, events):
         super().__init__(daemon=True);self.commands=commands;self.events=events
         self.monitoring=False;self.next_check=0;self.context=None
-        self.interval_minutes=load_interval()
+        self.interval_min,self.interval_max=load_intervals()
         self.capture_announced=False
         self.logged_in=False
         self.time_range=load_settings().get('time_range')
+        self.last_check_day=exporter.datetime.now(exporter.ZoneInfo('Asia/Shanghai')).date()
+    def schedule_next(self):
+        delay,target,midnight,minutes=next_schedule(self.interval_min,self.interval_max,self.time_range is None)
+        self.next_check=time.monotonic()+delay
+        return target.strftime('%Y/%m/%d %H:%M:%S')+('（零点切换日期）' if midnight else f'（本轮随机 {minutes:.2f} 分钟）')
     def emit(self,message):self.events.put(message)
     def set_auth(self,logged_in,reason=''):
         changed=self.logged_in!=logged_in
@@ -146,6 +175,8 @@ class Worker(threading.Thread):
         page.goto(LOGIN)
         self.emit('请在 Edge 完成登录和验证码，进入交易明细，确认筛选范围后点击“查询”。')
     def check(self):
+        self.last_check_day=exporter.datetime.now(exporter.ZoneInfo('Asia/Shanghai')).date()
+        result=None
         try:
             cfg=json.loads((ROOT/'config.json').read_text(encoding='utf-8'))
             cfg['time_range']=self.time_range
@@ -155,10 +186,6 @@ class Worker(threading.Thread):
             if not pages:raise exporter.LoginExpired('请在程序打开的 Edge 中重新登录')
             self.emit('正在检查所选时间范围…' if self.time_range else '正在检查当天全部交易…')
             result=exporter.run_once(cfg,BrowserClient(pages[0]),on_report=self.report)
-            if self.monitoring:
-                self.emit(result+'\n正在监测，下次检查：'+time.strftime('%H:%M:%S',time.localtime(time.time()+self.interval_minutes*60)))
-            else:
-                self.emit('本次检查完成：'+result+'\n当前未开启定时监测。')
         except (exporter.LoginExpired,FileNotFoundError):
             self.set_auth(False,'请重新登录并查询。')
             self.monitoring=False
@@ -168,7 +195,10 @@ class Worker(threading.Thread):
             logging.error('检查失败：%s',type(e).__name__)
             self.report({'total':'—','new':'—','result':'检查失败：'+type(e).__name__,'directory':str(EXPORTS)})
             self.emit('本次检查失败（'+type(e).__name__+'），没有更新已处理记录，将按设置的间隔重试。')
-        finally:self.next_check=time.monotonic()+self.interval_minutes*60
+        finally:
+            next_text=self.schedule_next()
+            if result is not None:
+                self.emit(result+'\n正在监测，下次检查：'+next_text if self.monitoring else '本次检查完成：'+result+'\n当前未开启定时监测。')
     def run(self):
         try:
             with sync_playwright() as p:
@@ -177,14 +207,16 @@ class Worker(threading.Thread):
                     except queue.Empty:cmd=None
                     if cmd=='quit':break
                     if isinstance(cmd,tuple) and cmd[0]=='interval':
-                        self.interval_minutes=validate_interval(cmd[1])
-                        save_setting('interval_minutes',self.interval_minutes)
-                        self.next_check=time.monotonic()+self.interval_minutes*60
-                        self.emit(f'检测间隔已保存为{self.interval_minutes:g}分钟。'+('下次检查从现在起计时。' if self.monitoring else ''))
+                        self.interval_min,self.interval_max=validate_intervals(cmd[1],cmd[2])
+                        data=load_settings();data.update(interval_min=self.interval_min,interval_max=self.interval_max)
+                        exporter.atomic_json(ROOT/'settings.json',data)
+                        next_text=self.schedule_next()
+                        self.emit(f'随机间隔已保存：{self.interval_min:g}–{self.interval_max:g}分钟。'+('\n下次检查：'+next_text if self.monitoring else ''))
                         continue
                     if isinstance(cmd,tuple) and cmd[0]=='range':
                         self.time_range=cmd[1]
                         save_setting('time_range',self.time_range)
+                        self.schedule_next()
                         self.emit('时间范围已保存：'+(self.time_range['start']+' 至 '+self.time_range['end'] if self.time_range else '当天，跨天自动更新'))
                         continue
                     if cmd=='login':
@@ -197,7 +229,11 @@ class Worker(threading.Thread):
                         if cmd=='start':self.monitoring=True
                         self.check()
                     elif cmd=='stop':self.monitoring=False;self.emit('已停止监测。')
-                    if self.monitoring and time.monotonic()>=self.next_check:self.check()
+                    day=exporter.datetime.now(exporter.ZoneInfo('Asia/Shanghai')).date()
+                    rollover=self.time_range is None and day!=self.last_check_day
+                    if self.monitoring and (rollover or time.monotonic()>=self.next_check):
+                        if rollover:self.emit('已到新的一天，自动切换日期并立即检查。')
+                        self.check()
                     if self.context:
                         try:
                             pages=self.context.pages
@@ -224,18 +260,21 @@ def main():
         except OSError:
             messagebox.showinfo('易收宝导出','程序已经打开，请使用现有窗口。');return
     logging.basicConfig(filename=ROOT/'运行日志.log',level=logging.INFO,encoding='utf-8',format='%(asctime)s %(levelname)s %(message)s')
-    window=tk.Tk();window.title('易收宝自动导出 v1.4');window.geometry('800x680');window.minsize(800,680)
+    window=tk.Tk();window.title('易收宝自动导出 v1.5');window.geometry('800x680');window.minsize(800,680)
     panel=ttk.Frame(window,padding=14);panel.pack(fill='both',expand=True)
     ttk.Label(panel,text='发现新增交易，导出所选时间范围完整列表',font=('Microsoft YaHei',13)).pack(anchor='w',pady=(0,14))
     commands=queue.Queue();events=queue.Queue();worker=Worker(commands,events);worker.start()
     interval_row=ttk.Frame(panel);interval_row.pack(fill='x',pady=(0,14))
-    ttk.Label(interval_row,text='检测间隔（分钟）：').pack(side='left')
-    interval=tk.StringVar(value=f'{load_interval():g}')
-    ttk.Spinbox(interval_row,from_=1,to=1440,textvariable=interval,width=8).pack(side='left',padx=8)
+    ttk.Label(interval_row,text='随机检测间隔（分钟）：').pack(side='left')
+    low,high=load_intervals()
+    interval_min=tk.StringVar(value=f'{low:g}');interval_max=tk.StringVar(value=f'{high:g}')
+    ttk.Spinbox(interval_row,from_=1,to=1440,textvariable=interval_min,width=6).pack(side='left',padx=6)
+    ttk.Label(interval_row,text='至').pack(side='left')
+    ttk.Spinbox(interval_row,from_=1,to=1440,textvariable=interval_max,width=6).pack(side='left',padx=6)
     def save_interval():
-        try:minutes=validate_interval(interval.get())
-        except (ValueError,TypeError):messagebox.showerror('输入错误','请输入1到1440之间的分钟数。');return
-        commands.put(('interval',minutes))
+        try:low,high=validate_intervals(interval_min.get(),interval_max.get())
+        except (ValueError,TypeError):messagebox.showerror('输入错误','请输入1到1440之间的分钟数，最小值不能大于最大值。');return
+        commands.put(('interval',low,high))
     ttk.Button(interval_row,text='保存间隔',command=save_interval).pack(side='left')
     selected=load_settings().get('time_range')
     today=exporter.datetime.now(exporter.ZoneInfo('Asia/Shanghai')).strftime('%Y/%m/%d')
@@ -305,7 +344,13 @@ def main():
         EXPORTS.mkdir(parents=True,exist_ok=True);os.startfile(EXPORTS)
     ttk.Button(panel,text='打开导出目录',command=open_folder).pack(anchor='w',pady=10)
     ttk.Label(panel,text='保持程序运行；可最小化。关闭窗口会停止监测。\n登录过期需重新完成验证码；电脑休眠时不能检查。').pack(anchor='w')
+    ui_day=[today]
     def poll():
+        current_day=exporter.datetime.now(exporter.ZoneInfo('Asia/Shanghai')).strftime('%Y/%m/%d')
+        if current_day!=ui_day[0]:
+            ui_day[0]=current_day
+            if range_mode.get()=='当天':
+                start_value.set(current_day+' 00:00:00');end_value.set(current_day+' 23:59:59')
         try:
             while True:
                 event=events.get_nowait()
