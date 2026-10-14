@@ -1,5 +1,6 @@
 import json
 import base64
+import calendar
 import logging
 import os
 from pathlib import Path
@@ -46,6 +47,13 @@ def load_interval():
     try:return validate_interval(json.loads((ROOT/'settings.json').read_text(encoding='utf-8'))['interval_minutes'])
     except (OSError,ValueError,KeyError,TypeError):return 10.0
 
+def load_settings():
+    try:return json.loads((ROOT/'settings.json').read_text(encoding='utf-8'))
+    except (OSError,ValueError):return {}
+
+def save_setting(key,value):
+    data=load_settings();data[key]=value;exporter.atomic_json(ROOT/'settings.json',data)
+
 class BrowserClient:
     """在已登录的 Edge 中发送请求，使用浏览器证书与网络配置。"""
     def __init__(self,page):self.page=page;self.headers={}
@@ -83,7 +91,16 @@ class Worker(threading.Thread):
         self.monitoring=False;self.next_check=0;self.context=None
         self.interval_minutes=load_interval()
         self.capture_announced=False
+        self.logged_in=False
+        self.time_range=load_settings().get('time_range')
     def emit(self,message):self.events.put(message)
+    def set_auth(self,logged_in,reason=''):
+        changed=self.logged_in!=logged_in
+        self.logged_in=logged_in
+        if changed:self.events.put({'kind':'auth','logged_in':logged_in})
+        if changed and not logged_in:
+            self.monitoring=False;self.capture_announced=False
+            self.emit('已退出登录，监测已暂停。'+reason)
     def report(self,data):
         data=dict(data);data['kind']='log'
         data['time']=exporter.datetime.now(exporter.ZoneInfo('Asia/Shanghai')).strftime('%Y/%m/%d %H:%M:%S')
@@ -103,11 +120,12 @@ class Worker(threading.Thread):
                 state.unlink(missing_ok=True)
             exporter.atomic_json(ROOT/'auth.json',{'session_id':session})
             exporter.atomic_json(cfg_path,config)
+            self.set_auth(True)
             if not self.capture_announced:
                 self.capture_announced=True
                 self.emit('登录和查询范围已获取。可以开始监测。')
         except exporter.LoginExpired:
-            self.emit('登录已过期，请在浏览器重新登录。')
+            self.set_auth(False,'请重新登录。')
         except Exception:
             self.emit('未能读取查询信息，请登录后在交易明细点击“查询”。')
     def open_login(self,p):
@@ -115,7 +133,9 @@ class Worker(threading.Thread):
         if self.context:
             try:
                 page=self.context.pages[0] if self.context.pages else self.context.new_page()
-                page.bring_to_front();page.goto(LOGIN);return
+                page.bring_to_front()
+                if not self.logged_in:page.goto(LOGIN)
+                return
             except Exception:
                 try:self.context.close()
                 except Exception:pass
@@ -128,17 +148,19 @@ class Worker(threading.Thread):
     def check(self):
         try:
             cfg=json.loads((ROOT/'config.json').read_text(encoding='utf-8'))
+            cfg['time_range']=self.time_range
             if not self.context or not self.context.pages:
                 raise exporter.LoginExpired('请保持程序打开的 Edge 浏览器运行')
             pages=[p for p in self.context.pages if urlsplit(p.url).hostname=='aapw.nbcb.com.cn']
             if not pages:raise exporter.LoginExpired('请在程序打开的 Edge 中重新登录')
-            self.emit('正在检查当天全部交易…')
+            self.emit('正在检查所选时间范围…' if self.time_range else '正在检查当天全部交易…')
             result=exporter.run_once(cfg,BrowserClient(pages[0]),on_report=self.report)
             if self.monitoring:
                 self.emit(result+'\n正在监测，下次检查：'+time.strftime('%H:%M:%S',time.localtime(time.time()+self.interval_minutes*60)))
             else:
                 self.emit('本次检查完成：'+result+'\n当前未开启定时监测。')
         except (exporter.LoginExpired,FileNotFoundError):
+            self.set_auth(False,'请重新登录并查询。')
             self.monitoring=False
             self.report({'total':'—','new':'—','result':'暂停：需要重新登录','directory':str(EXPORTS)})
             self.emit('监测已暂停：请点击“登录”，完成验证并查询，然后重新开始监测。')
@@ -156,12 +178,17 @@ class Worker(threading.Thread):
                     if cmd=='quit':break
                     if isinstance(cmd,tuple) and cmd[0]=='interval':
                         self.interval_minutes=validate_interval(cmd[1])
-                        exporter.atomic_json(ROOT/'settings.json',{'interval_minutes':self.interval_minutes})
+                        save_setting('interval_minutes',self.interval_minutes)
                         self.next_check=time.monotonic()+self.interval_minutes*60
                         self.emit(f'检测间隔已保存为{self.interval_minutes:g}分钟。'+('下次检查从现在起计时。' if self.monitoring else ''))
                         continue
+                    if isinstance(cmd,tuple) and cmd[0]=='range':
+                        self.time_range=cmd[1]
+                        save_setting('time_range',self.time_range)
+                        self.emit('时间范围已保存：'+(self.time_range['start']+' 至 '+self.time_range['end'] if self.time_range else '当天，跨天自动更新'))
+                        continue
                     if cmd=='login':
-                        self.monitoring=False
+                        if not self.logged_in:self.monitoring=False
                         try:self.open_login(p)
                         except Exception as e:
                             logging.error('打开 Edge 失败：%s',type(e).__name__)
@@ -174,9 +201,13 @@ class Worker(threading.Thread):
                     if self.context:
                         try:
                             pages=self.context.pages
-                            if pages:pages[0].wait_for_timeout(200)
-                            else:self.context=None
-                        except Exception:self.context=None
+                            if pages:
+                                bank=[page for page in pages if urlsplit(page.url).hostname=='aapw.nbcb.com.cn']
+                                if bank and all(urlsplit(page.url).fragment.strip('/').startswith('login') for page in bank):
+                                    self.set_auth(False,'请点击登录按钮重新登录。')
+                                pages[0].wait_for_timeout(200)
+                            else:self.context=None;self.set_auth(False,'登录浏览器已关闭。')
+                        except Exception:self.context=None;self.set_auth(False,'登录浏览器已关闭。')
                     else:time.sleep(.2)
                 if self.context:
                     try:self.context.close()
@@ -193,9 +224,9 @@ def main():
         except OSError:
             messagebox.showinfo('易收宝导出','程序已经打开，请使用现有窗口。');return
     logging.basicConfig(filename=ROOT/'运行日志.log',level=logging.INFO,encoding='utf-8',format='%(asctime)s %(levelname)s %(message)s')
-    window=tk.Tk();window.title('易收宝自动导出 v1.3');window.geometry('760x650');window.minsize(760,650)
-    panel=ttk.Frame(window,padding=20);panel.pack(fill='both',expand=True)
-    ttk.Label(panel,text='发现新增交易，导出当天完整列表',font=('Microsoft YaHei',13)).pack(anchor='w',pady=(0,14))
+    window=tk.Tk();window.title('易收宝自动导出 v1.4');window.geometry('800x680');window.minsize(800,680)
+    panel=ttk.Frame(window,padding=14);panel.pack(fill='both',expand=True)
+    ttk.Label(panel,text='发现新增交易，导出所选时间范围完整列表',font=('Microsoft YaHei',13)).pack(anchor='w',pady=(0,14))
     commands=queue.Queue();events=queue.Queue();worker=Worker(commands,events);worker.start()
     interval_row=ttk.Frame(panel);interval_row.pack(fill='x',pady=(0,14))
     ttk.Label(interval_row,text='检测间隔（分钟）：').pack(side='left')
@@ -206,14 +237,59 @@ def main():
         except (ValueError,TypeError):messagebox.showerror('输入错误','请输入1到1440之间的分钟数。');return
         commands.put(('interval',minutes))
     ttk.Button(interval_row,text='保存间隔',command=save_interval).pack(side='left')
+    selected=load_settings().get('time_range')
+    today=exporter.datetime.now(exporter.ZoneInfo('Asia/Shanghai')).strftime('%Y/%m/%d')
+    range_mode=tk.StringVar(value='自选时间' if selected else '当天')
+    start_value=tk.StringVar(value=selected['start'] if selected else today+' 00:00:00')
+    end_value=tk.StringVar(value=selected['end'] if selected else today+' 23:59:59')
+    range_panel=ttk.Frame(panel);range_panel.pack(fill='x',pady=(0,12))
+    ttk.Label(range_panel,text='交易时间：').grid(row=0,column=0,sticky='w')
+    ttk.Combobox(range_panel,textvariable=range_mode,values=['当天','自选时间'],state='readonly',width=10).grid(row=0,column=1,sticky='w',padx=6)
+    def pick_date(value):
+        try:original=exporter.datetime.strptime(value.get(),'%Y/%m/%d %H:%M:%S')
+        except ValueError:original=exporter.datetime.now()
+        popup=tk.Toplevel(window);popup.title('选择日期');popup.transient(window);popup.grab_set()
+        year=tk.IntVar(value=original.year);month=tk.IntVar(value=original.month)
+        nav=ttk.Frame(popup,padding=8);nav.pack(fill='x')
+        ttk.Spinbox(nav,from_=2000,to=2100,textvariable=year,width=6).pack(side='left')
+        ttk.Label(nav,text='年').pack(side='left');ttk.Spinbox(nav,from_=1,to=12,textvariable=month,width=4).pack(side='left');ttk.Label(nav,text='月').pack(side='left')
+        grid=ttk.Frame(popup,padding=8);grid.pack()
+        def choose(day):
+            value.set(f'{year.get():04d}/{month.get():02d}/{day:02d} '+original.strftime('%H:%M:%S'));popup.destroy()
+        def draw(*args):
+            try:y=year.get();m=month.get();weeks=calendar.monthcalendar(y,m)
+            except (ValueError,tk.TclError):return
+            for child in grid.winfo_children():child.destroy()
+            for col,label in enumerate('一二三四五六日'):ttk.Label(grid,text=label).grid(row=0,column=col)
+            for row,week in enumerate(weeks,1):
+                for col,day in enumerate(week):
+                    if day:ttk.Button(grid,text=str(day),width=3,command=lambda d=day:choose(d)).grid(row=row,column=col,padx=1,pady=1)
+        year.trace_add('write',draw);month.trace_add('write',draw);draw()
+    for row,label,value in [(1,'开始',start_value),(2,'结束',end_value)]:
+        ttk.Label(range_panel,text=label).grid(row=row,column=0,sticky='w',pady=3)
+        ttk.Entry(range_panel,textvariable=value,width=24).grid(row=row,column=1,padx=6,sticky='w')
+        ttk.Button(range_panel,text='选择日期',command=lambda v=value:pick_date(v)).grid(row=row,column=2,padx=6)
+    ttk.Label(range_panel,text='格式：年/月/日 时:分:秒（北京时间）').grid(row=1,column=3,sticky='w',padx=8)
+    def save_range():
+        value=None
+        if range_mode.get()=='自选时间':
+            try:
+                a,b=exporter.validate_range(start_value.get().strip(),end_value.get().strip())
+                value={'start':a.strftime('%Y/%m/%d %H:%M:%S'),'end':b.strftime('%Y/%m/%d %H:%M:%S')}
+            except ValueError:
+                messagebox.showerror('时间范围错误','请输入有效日期和时分秒，且开始时间不能晚于结束时间。');return
+        commands.put(('range',value))
+    ttk.Button(range_panel,text='保存时间范围',command=save_range).grid(row=2,column=3,sticky='w',padx=8)
     buttons=ttk.Frame(panel);buttons.pack(fill='x')
-    for label,cmd in [('登录','login'),('开始监测','start'),('立即检查','once'),('停止监测','stop')]:
-        ttk.Button(buttons,text=label,command=lambda c=cmd:commands.put(c)).pack(side='left',padx=(0,8))
+    action_buttons={}
+    for label,cmd in [('未登录（登录）','login'),('开始监测','start'),('立即检查','once'),('停止监测','stop')]:
+        button=ttk.Button(buttons,text=label,command=lambda c=cmd:commands.put(c));button.pack(side='left',padx=(0,8));action_buttons[cmd]=button
+    action_buttons['start'].configure(state='disabled');action_buttons['once'].configure(state='disabled')
     status=tk.StringVar(value='先点击“登录”。无需复制 Cookie 或会话值。')
-    ttk.Label(panel,textvariable=status,wraplength=570,justify='left').pack(anchor='w',pady=20)
+    ttk.Label(panel,textvariable=status,wraplength=730,justify='left').pack(anchor='w',pady=10)
     ttk.Label(panel,text='导出目录：'+str(EXPORTS),wraplength=570).pack(anchor='w')
     ttk.Label(panel,text='检查日志（点击一行打开对应目录）').pack(anchor='w',pady=(12,4))
-    log_frame=ttk.Frame(panel,height=170);log_frame.pack(fill='x');log_frame.pack_propagate(False)
+    log_frame=ttk.Frame(panel,height=120);log_frame.pack(fill='x');log_frame.pack_propagate(False)
     logs=ttk.Treeview(log_frame,columns=('time','total','new','result'),show='headings',height=6,selectmode='browse')
     for key,label,width in [('time','检查时间',175),('total','数据量',70),('new','新增',65),('result','结果',350)]:
         logs.heading(key,text=label);logs.column(key,width=width,anchor='w' if key in ('time','result') else 'center',stretch=key=='result')
@@ -233,7 +309,10 @@ def main():
         try:
             while True:
                 event=events.get_nowait()
-                if isinstance(event,dict) and event.get('kind')=='log':
+                if isinstance(event,dict) and event.get('kind')=='auth':
+                    ready=event['logged_in'];action_buttons['login'].configure(text='已登录' if ready else '已退出（重新登录）')
+                    action_buttons['start'].configure(state='normal' if ready else 'disabled');action_buttons['once'].configure(state='normal' if ready else 'disabled')
+                elif isinstance(event,dict) and event.get('kind')=='log':
                     iid=logs.insert('',0,values=(event['time'],event['total'],event['new'],event['result']))
                     log_targets[iid]=event['directory']
                     children=logs.get_children()
