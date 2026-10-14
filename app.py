@@ -82,6 +82,7 @@ class Worker(threading.Thread):
         super().__init__(daemon=True);self.commands=commands;self.events=events
         self.monitoring=False;self.next_check=0;self.context=None
         self.interval_minutes=load_interval()
+        self.capture_announced=False
     def emit(self,message):self.events.put(message)
     def captured(self,response):
         try:
@@ -98,12 +99,15 @@ class Worker(threading.Thread):
                 state.unlink(missing_ok=True)
             exporter.atomic_json(ROOT/'auth.json',{'session_id':session})
             exporter.atomic_json(cfg_path,config)
-            self.emit('登录和查询范围已获取。可以开始监测。')
+            if not self.capture_announced:
+                self.capture_announced=True
+                self.emit('登录和查询范围已获取。可以开始监测。')
         except exporter.LoginExpired:
             self.emit('登录已过期，请在浏览器重新登录。')
         except Exception:
             self.emit('未能读取查询信息，请登录后在交易明细点击“查询”。')
     def open_login(self,p):
+        self.capture_announced=False
         if self.context:
             try:
                 page=self.context.pages[0] if self.context.pages else self.context.new_page()
@@ -126,7 +130,10 @@ class Worker(threading.Thread):
             if not pages:raise exporter.LoginExpired('请在程序打开的 Edge 中重新登录')
             self.emit('正在检查当天全部交易…')
             result=exporter.run_once(cfg,BrowserClient(pages[0]))
-            self.emit(result+'\n下次检查：'+time.strftime('%H:%M:%S',time.localtime(time.time()+self.interval_minutes*60)))
+            if self.monitoring:
+                self.emit(result+'\n正在监测，下次检查：'+time.strftime('%H:%M:%S',time.localtime(time.time()+self.interval_minutes*60)))
+            else:
+                self.emit('本次检查完成：'+result+'\n当前未开启定时监测。')
         except (exporter.LoginExpired,FileNotFoundError):
             self.monitoring=False
             self.emit('监测已暂停：请点击“登录”，完成验证并查询，然后重新开始监测。')
@@ -180,7 +187,7 @@ def main():
         except OSError:
             messagebox.showinfo('易收宝导出','程序已经打开，请使用现有窗口。');return
     logging.basicConfig(filename=ROOT/'运行日志.log',level=logging.INFO,encoding='utf-8',format='%(asctime)s %(levelname)s %(message)s')
-    window=tk.Tk();window.title('易收宝自动导出 v1.1');window.geometry('650x390');window.minsize(650,390)
+    window=tk.Tk();window.title('易收宝自动导出 v1.2');window.geometry('650x390');window.minsize(650,390)
     panel=ttk.Frame(window,padding=20);panel.pack(fill='both',expand=True)
     ttk.Label(panel,text='发现新增交易，导出当天完整列表',font=('Microsoft YaHei',13)).pack(anchor='w',pady=(0,14))
     commands=queue.Queue();events=queue.Queue();worker=Worker(commands,events);worker.start()
