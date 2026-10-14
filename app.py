@@ -263,7 +263,7 @@ def main():
         except OSError:
             messagebox.showinfo('易收宝导出','程序已经打开，请使用现有窗口。');return
     logging.basicConfig(filename=ROOT/'运行日志.log',level=logging.INFO,encoding='utf-8',format='%(asctime)s %(levelname)s %(message)s')
-    window=tk.Tk();window.title('易收宝自动导出 v1.6');window.geometry('800x720');window.minsize(800,720)
+    window=tk.Tk();window.title('易收宝自动导出 v1.7');window.geometry('800x720');window.minsize(800,720)
     panel=ttk.Frame(window,padding=14);panel.pack(fill='both',expand=True)
     ttk.Label(panel,text='发现新增交易，导出所选时间范围完整列表',font=('Microsoft YaHei',13)).pack(anchor='w',pady=(0,14))
     commands=queue.Queue();events=queue.Queue();worker=Worker(commands,events);worker.start()
