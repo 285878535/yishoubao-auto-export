@@ -32,6 +32,13 @@ def required(mapping,key,stage):
         raise DataSchemaError(f'{stage}缺少字段「{key}」；可用字段：{keys}')
     return mapping[key]
 
+def normalize_export_header(value):
+    name=str(value).strip().lstrip('\ufeff')
+    aliases={'交易金额(元)':'交易金额','交易金额（元）':'交易金额',
+             '实际收入金额(元)':'实际收入金额','实际收入金额（元）':'实际收入金额',
+             '手续费(元)':'手续费','手续费（元）':'手续费'}
+    return aliases.get(name,name)
+
 def atomic_json(path, value):
     tmp = path.with_suffix('.tmp')
     tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -104,7 +111,7 @@ def read_export(content):
         raise RuntimeError('导出接口未返回 Excel 文件')
     sheet = xlrd.open_workbook(file_contents=content).sheet_by_index(0)
     for i in range(min(10,sheet.nrows)):
-        header = [str(v).strip().lstrip('\ufeff') for v in sheet.row_values(i)]
+        header = [normalize_export_header(v) for v in sheet.row_values(i)]
         if '交易日期' in header and '平台流水号' in header:
             return [dict(zip(header,sheet.row_values(n))) for n in range(i+1,sheet.nrows)
                     if sheet.cell_value(n,header.index('平台流水号'))]
