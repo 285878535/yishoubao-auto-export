@@ -132,12 +132,12 @@ def make_workbook(rows, target):
     temp=target.with_suffix('.tmp.xlsx');wb.save(temp);temp.replace(target)
     return {r[8] for r in parsed}
 
-def run_once(config):
+def run_once(config, client=None):
     now=datetime.now(ZoneInfo('Asia/Shanghai')); day=now.strftime('%Y-%m-%d')
     auth_path=ROOT/'auth.json'
     if not auth_path.exists(): raise LoginExpired('尚未配置会话，请运行update-login.bat')
     auth=json.loads(auth_path.read_text(encoding='utf-8'))
-    client=requests.Session()
+    if client is None: client=requests.Session()
     client.headers.update({'X-GW-APP-ID':'1004','X-GW-APP-MAIN-ID':'1004','X-GW-SESSION-ID':auth['session_id'],
                            'Content-Type':'application/json; charset=UTF-8'})
     params=today_params(config,day)
