@@ -84,6 +84,10 @@ class Worker(threading.Thread):
         self.interval_minutes=load_interval()
         self.capture_announced=False
     def emit(self,message):self.events.put(message)
+    def report(self,data):
+        data=dict(data);data['kind']='log'
+        data['time']=exporter.datetime.now(exporter.ZoneInfo('Asia/Shanghai')).strftime('%Y/%m/%d %H:%M:%S')
+        self.events.put(data)
     def captured(self,response):
         try:
             if '/pc/transDetail/list' not in response.url:return
@@ -129,16 +133,18 @@ class Worker(threading.Thread):
             pages=[p for p in self.context.pages if urlsplit(p.url).hostname=='aapw.nbcb.com.cn']
             if not pages:raise exporter.LoginExpired('请在程序打开的 Edge 中重新登录')
             self.emit('正在检查当天全部交易…')
-            result=exporter.run_once(cfg,BrowserClient(pages[0]))
+            result=exporter.run_once(cfg,BrowserClient(pages[0]),on_report=self.report)
             if self.monitoring:
                 self.emit(result+'\n正在监测，下次检查：'+time.strftime('%H:%M:%S',time.localtime(time.time()+self.interval_minutes*60)))
             else:
                 self.emit('本次检查完成：'+result+'\n当前未开启定时监测。')
         except (exporter.LoginExpired,FileNotFoundError):
             self.monitoring=False
+            self.report({'total':'—','new':'—','result':'暂停：需要重新登录','directory':str(EXPORTS)})
             self.emit('监测已暂停：请点击“登录”，完成验证并查询，然后重新开始监测。')
         except Exception as e:
             logging.error('检查失败：%s',type(e).__name__)
+            self.report({'total':'—','new':'—','result':'检查失败：'+type(e).__name__,'directory':str(EXPORTS)})
             self.emit('本次检查失败（'+type(e).__name__+'），没有更新已处理记录，将按设置的间隔重试。')
         finally:self.next_check=time.monotonic()+self.interval_minutes*60
     def run(self):
@@ -187,7 +193,7 @@ def main():
         except OSError:
             messagebox.showinfo('易收宝导出','程序已经打开，请使用现有窗口。');return
     logging.basicConfig(filename=ROOT/'运行日志.log',level=logging.INFO,encoding='utf-8',format='%(asctime)s %(levelname)s %(message)s')
-    window=tk.Tk();window.title('易收宝自动导出 v1.2');window.geometry('650x390');window.minsize(650,390)
+    window=tk.Tk();window.title('易收宝自动导出 v1.3');window.geometry('760x560');window.minsize(760,560)
     panel=ttk.Frame(window,padding=20);panel.pack(fill='both',expand=True)
     ttk.Label(panel,text='发现新增交易，导出当天完整列表',font=('Microsoft YaHei',13)).pack(anchor='w',pady=(0,14))
     commands=queue.Queue();events=queue.Queue();worker=Worker(commands,events);worker.start()
@@ -206,13 +212,33 @@ def main():
     status=tk.StringVar(value='先点击“登录”。无需复制 Cookie 或会话值。')
     ttk.Label(panel,textvariable=status,wraplength=570,justify='left').pack(anchor='w',pady=20)
     ttk.Label(panel,text='导出目录：'+str(EXPORTS),wraplength=570).pack(anchor='w')
+    ttk.Label(panel,text='检查日志（点击一行打开对应目录）').pack(anchor='w',pady=(12,4))
+    log_frame=ttk.Frame(panel,height=170);log_frame.pack(fill='x');log_frame.pack_propagate(False)
+    logs=ttk.Treeview(log_frame,columns=('time','total','new','result'),show='headings',height=6,selectmode='browse')
+    for key,label,width in [('time','检查时间',175),('total','数据量',70),('new','新增',65),('result','结果',350)]:
+        logs.heading(key,text=label);logs.column(key,width=width,anchor='w' if key in ('time','result') else 'center',stretch=key=='result')
+    scrollbar=ttk.Scrollbar(log_frame,orient='vertical',command=logs.yview)
+    logs.configure(yscrollcommand=scrollbar.set);scrollbar.pack(side='right',fill='y');logs.pack(side='left',fill='both',expand=True)
+    log_targets={}
+    def open_log_directory(event):
+        iid=logs.identify_row(event.y)
+        if iid and iid in log_targets:
+            folder=Path(log_targets[iid]);folder.mkdir(parents=True,exist_ok=True);os.startfile(folder)
+    logs.bind('<ButtonRelease-1>',open_log_directory)
     def open_folder():
         EXPORTS.mkdir(parents=True,exist_ok=True);os.startfile(EXPORTS)
     ttk.Button(panel,text='打开导出目录',command=open_folder).pack(anchor='w',pady=10)
     ttk.Label(panel,text='保持程序运行；可最小化。关闭窗口会停止监测。\n登录过期需重新完成验证码；电脑休眠时不能检查。').pack(anchor='w')
     def poll():
         try:
-            while True:status.set(events.get_nowait())
+            while True:
+                event=events.get_nowait()
+                if isinstance(event,dict) and event.get('kind')=='log':
+                    iid=logs.insert('',0,values=(event['time'],event['total'],event['new'],event['result']))
+                    log_targets[iid]=event['directory']
+                    children=logs.get_children()
+                    for old in children[500:]:logs.delete(old);log_targets.pop(old,None)
+                else:status.set(event)
         except queue.Empty:pass
         window.after(200,poll)
     def close():
