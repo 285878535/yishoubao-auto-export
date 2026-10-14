@@ -38,7 +38,7 @@ def today_params(config, day):
     if selected:
         start,end=validate_range(selected['start'],selected['end'])
         a=start.strftime('%Y%m%d%H%M%S');b=end.strftime('%Y%m%d%H%M%S')
-        params.update(startDateTime=a,endDateTime=b,timeValue=[a,b],sumTimeType='')
+        params.update(startDateTime=a,endDateTime=b,timeValue=[a,b],sumTimeType='4')
     return params
 
 def validate_range(start,end):
