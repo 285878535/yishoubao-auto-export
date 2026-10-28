@@ -36,9 +36,7 @@ def parse_capture(url, headers, payload, response):
                      'params':payload['params'],'output_dir':str(EXPORTS),'timeout_seconds':30}
 
 def scope(config):
-    p=dict(config['params'])
-    for k in ['startDateTime','endDateTime','timeValue','sumTimeType','desc','orderBy']: p.pop(k,None)
-    return p
+    return exporter.query_scope(config['params'])
 
 def validate_interval(value):
     minutes=float(value)
@@ -146,6 +144,8 @@ class Worker(threading.Thread):
         self.events.put(data)
     def captured(self,response):
         try:
+            # 自动检测正在使用的请求不能反过来改写网页筛选配置或清空基准。
+            if self.checking:return
             if '/pc/transDetail/list' not in response.url:return
             request=response.request
             headers=request.all_headers()
@@ -154,9 +154,7 @@ class Worker(threading.Thread):
             result=parse_capture(response.url,headers,request.post_data_json,response.json())
             if result is None:return
             session,config=result
-            cfg_path=ROOT/'config.json';state=ROOT/'state.json'
-            if cfg_path.exists() and scope(json.loads(cfg_path.read_text(encoding='utf-8')))!=scope(config):
-                state.unlink(missing_ok=True)
+            cfg_path=ROOT/'config.json'
             exporter.atomic_json(ROOT/'auth.json',{'session_id':session})
             exporter.atomic_json(cfg_path,config)
             self.set_auth(True)
@@ -283,7 +281,7 @@ def main():
         except OSError:
             messagebox.showinfo('易收宝导出','程序已经打开，请使用现有窗口。');return
     logging.basicConfig(filename=ROOT/'运行日志.log',level=logging.INFO,encoding='utf-8',format='%(asctime)s %(levelname)s %(message)s')
-    window=tk.Tk();window.title('易收宝自动导出 v1.8')
+    window=tk.Tk();window.title('易收宝自动导出 v1.9')
     window.geometry(f'960x{min(820,max(680,window.winfo_screenheight()-85))}');window.minsize(900,680)
     bg='#F2F5FA';ink='#17263C';muted='#64748B';blue='#2563EB';white='#FFFFFF'
     window.configure(bg=bg)
@@ -309,7 +307,7 @@ def main():
     panel=ttk.Frame(window,padding=(20,16));panel.pack(fill='both',expand=True)
     header=ttk.Frame(panel);header.pack(fill='x',pady=(0,12))
     ttk.Label(header,text='易收宝自动导出',style='Title.TLabel').pack(side='left')
-    ttk.Label(header,text='v1.8  ·  北京时间',style='Muted.TLabel').pack(side='right')
+    ttk.Label(header,text='v1.9  ·  北京时间',style='Muted.TLabel').pack(side='right')
     hero=ttk.Frame(panel,style='Card.TFrame',padding=(20,14));hero.pack(fill='x')
     hero.columnconfigure(0,weight=1);hero.columnconfigure(1,weight=0)
     state_row=ttk.Frame(hero,style='Card.TFrame');state_row.grid(row=0,column=0,sticky='nw')

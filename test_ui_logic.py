@@ -51,6 +51,13 @@ class CountdownTests(unittest.TestCase):
         self.assertTrue(midnight)
         self.assertEqual(target.day, 29)
 
+    def test_automatic_query_response_is_not_recaptured(self):
+        worker=app.Worker(queue.Queue(),queue.Queue())
+        worker.checking=True
+        with patch.object(app,'parse_capture',side_effect=AssertionError('automatic response recaptured')) as parser:
+            worker.captured(object())
+            parser.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -6,6 +6,7 @@ from decimal import Decimal
 import getpass
 import io
 import json
+import hashlib
 import logging
 from pathlib import Path
 import sys
@@ -61,6 +62,18 @@ def validate_range(start,end):
     a=datetime.strptime(start,'%Y/%m/%d %H:%M:%S');b=datetime.strptime(end,'%Y/%m/%d %H:%M:%S')
     if a>b:raise ValueError('开始时间不能晚于结束时间')
     return a,b
+
+def query_scope(params):
+    """仅保留实际筛选条件；空值和无序多选项统一表示。"""
+    ignored={'startDateTime','endDateTime','timeValue','sumTimeType','desc','orderBy','selectFlag','outTradeIdList'}
+    def canonical(value):
+        if value is None or value=='':return None
+        if isinstance(value,dict):return {k:canonical(v) for k,v in sorted(value.items()) if canonical(v) is not None}
+        if isinstance(value,list):
+            items=[canonical(v) for v in value];items=[v for v in items if v is not None]
+            return sorted(items,key=lambda v:json.dumps(v,sort_keys=True)) or None
+        return value
+    return canonical({k:v for k,v in params.items() if k not in ignored})
 
 def check_json(data):
     head = data.get('head', {})
@@ -177,16 +190,18 @@ def run_once(config, client=None, on_report=None):
     ids=list_all(client,config,params)
     state_path=ROOT/'state.json'
     state=json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else {}
-    if state.get('range_key')!=range_key:state={}
+    scope_key=hashlib.sha256(json.dumps(query_scope(params),sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+    if state.get('range_key')!=range_key or state.get('scope_key',scope_key)!=scope_key:state={}
+    has_baseline='checked_ids' in state or 'ids' in state
     previous=set(state.get('ids',[]))
     previous_check=set(state.get('checked_ids',state.get('ids',[])))
     checked_new=len(ids-previous_check)
     folder_name=day if not config.get('time_range') else params['startDateTime']+'_'+params['endDateTime']
     folder=ROOT/config.get('output_dir','exports')/folder_name
     if not ids or (state.get('range_key')==range_key and not ids-previous):
-        state.update(day=day,range_key=range_key,checked_ids=sorted(ids))
+        state.update(day=day,range_key=range_key,scope_key=scope_key,checked_ids=sorted(ids))
         atomic_json(state_path,state)
-        if on_report:on_report({'total':len(ids),'new':checked_new,'result':'无新增，无需导出','directory':str(folder)})
+        if on_report:on_report({'total':len(ids),'new':checked_new if has_baseline else '—','result':'无新增，无需导出' if has_baseline else '建立首次基准，当前无交易','directory':str(folder)})
         logging.info('无新增交易，当天共%d条',len(ids));return '没有新增交易'
     # 与网页“全选所有”一致：False 表示排除空列表，即导出所有匹配记录。
     export_params=copy.deepcopy(params);export_params.update(selectFlag=False,outTradeIdList=[])
@@ -197,8 +212,8 @@ def run_once(config, client=None, on_report=None):
     folder.mkdir(parents=True,exist_ok=True)
     target=folder/('交易明细-'+now.strftime('%Y%m%d-%H%M%S')+'.xlsx')
     saved_ids=make_workbook(rows,target)
-    atomic_json(state_path,{'day':day,'range_key':range_key,'ids':sorted(saved_ids),'checked_ids':sorted(saved_ids),'last_export':str(target),'exported_at':now.isoformat()})
-    if on_report:on_report({'total':len(rows),'new':len(saved_ids-previous_check),'result':'已导出完整列表','directory':str(folder)})
+    atomic_json(state_path,{'day':day,'range_key':range_key,'scope_key':scope_key,'ids':sorted(saved_ids),'checked_ids':sorted(saved_ids),'last_export':str(target),'exported_at':now.isoformat()})
+    if on_report:on_report({'total':len(rows),'new':len(saved_ids-previous_check) if has_baseline else '—','result':'已导出完整列表' if has_baseline else '建立基准，已导出完整列表','directory':str(folder)})
     logging.info('已导出%d条完整记录：%s',len(rows),target.name)
     return f'已导出{len(rows)}条：{target}'
 
