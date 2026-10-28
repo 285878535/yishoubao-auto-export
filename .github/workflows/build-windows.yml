@@ -6,6 +6,7 @@ on:
       - app.py
       - exporter.py
       - requirements.txt
+      - test_ui_logic.py
       - .github/workflows/build-windows.yml
 permissions:
   contents: read
@@ -20,6 +21,7 @@ jobs:
           architecture: x64
       - run: python -m pip install -r requirements.txt
       - run: python -m compileall -q app.py exporter.py
+      - run: python -m unittest -v test_ui_logic
       - run: python -c "import app; assert app.validate_interval('5') == 5; assert app.validate_interval('30') == 30"
       - run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name YiShouBao --collect-all playwright --collect-all tzdata app.py
       - shell: pwsh
@@ -28,6 +30,15 @@ jobs:
           $app = Start-Process dist/YiShouBao.exe -PassThru
           Start-Sleep -Seconds 15
           if ($app.HasExited) { throw "EXE exited during startup, code $($app.ExitCode)" }
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -AssemblyName System.Drawing
+          $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $image = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
+          $graphics = [System.Drawing.Graphics]::FromImage($image)
+          $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+          $image.Save((Join-Path $PWD 'dist/ui-preview.png'))
+          $graphics.Dispose()
+          $image.Dispose()
           Stop-Process -Id $app.Id -Force
           Get-FileHash dist/YiShouBao.exe -Algorithm SHA256 | Format-List | Out-File dist/SHA256.txt
       - uses: actions/upload-artifact@v4
@@ -36,5 +47,11 @@ jobs:
           path: |
             dist/YiShouBao.exe
             dist/SHA256.txt
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YiShouBao-UI-preview
+          path: dist/ui-preview.png
           if-no-files-found: error
           retention-days: 14
