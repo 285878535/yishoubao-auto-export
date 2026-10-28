@@ -18,6 +18,7 @@ from playwright.sync_api import sync_playwright
 import exporter
 
 LOGIN = 'https://aapw.nbcb.com.cn/ipayPcView/#/login'
+TRANSACTIONS = 'https://aapw.nbcb.com.cn/ipayPcView/#/reconciliationCenter/transaction/transactionDetail'
 ROOT = Path(os.environ.get('LOCALAPPDATA',str(Path.home()))) / 'YiShouBaoExporter'
 ROOT.mkdir(parents=True,exist_ok=True)
 EXPORTS = Path.home() / 'Documents' / '易收宝导出'
@@ -119,10 +120,12 @@ class Worker(threading.Thread):
         self.last_check_day=exporter.datetime.now(exporter.ZoneInfo('Asia/Shanghai')).date()
         self.checking=False
         self.next_display='—'
+        self.restoring=False
+        self.login_page_verified=False
     def publish_state(self):
         self.events.put({'kind':'state','monitoring':self.monitoring,'checking':self.checking,
                          'logged_in':self.logged_in,'deadline':self.next_check if self.monitoring else None,
-                         'next_display':self.next_display if self.monitoring else '—'})
+                         'next_display':self.next_display if self.monitoring else '—','restoring':self.restoring})
     def schedule_next(self):
         delay,target,midnight,minutes=next_schedule(self.interval_min,self.interval_max,self.time_range is None)
         self.next_check=time.monotonic()+delay
@@ -145,7 +148,7 @@ class Worker(threading.Thread):
     def captured(self,response):
         try:
             # 自动检测正在使用的请求不能反过来改写网页筛选配置或清空基准。
-            if self.checking:return
+            if self.checking or self.restoring:return
             if '/pc/transDetail/list' not in response.url:return
             request=response.request
             headers=request.all_headers()
@@ -166,6 +169,7 @@ class Worker(threading.Thread):
         except Exception:
             self.emit('未能读取查询信息，请登录后在交易明细点击“查询”。')
     def open_login(self,p):
+        self.login_page_verified=False
         self.capture_announced=False
         if self.context:
             try:
@@ -182,6 +186,43 @@ class Worker(threading.Thread):
         page=self.context.pages[0] if self.context.pages else self.context.new_page()
         page.goto(LOGIN)
         self.emit('请在 Edge 完成登录和验证码，进入交易明细，确认筛选范围后点击“查询”。')
+    def restore_session(self,p):
+        """只验证保存的会话，不导出、不改新增基准，也不启动定时监测。"""
+        if not (ROOT/'auth.json').exists() or not (ROOT/'config.json').exists():return
+        self.restoring=True;self.publish_state()
+        self.emit('正在自动检查上次登录状态…')
+        try:
+            auth=json.loads((ROOT/'auth.json').read_text(encoding='utf-8'))
+            config=json.loads((ROOT/'config.json').read_text(encoding='utf-8'))
+            session=auth.get('session_id')
+            if not session:raise exporter.LoginExpired('未保存有效会话')
+            self.context=p.chromium.launch_persistent_context(str(ROOT/'browser-profile'),channel='msedge',headless=False)
+            self.context.on('response',self.captured)
+            # 银行用户资料在持久化 localStorage 中；sessionId 则需要在新浏览器进程恢复。
+            self.context.add_init_script("if (location.origin === 'https://aapw.nbcb.com.cn' && !sessionStorage.getItem('sessionId')) sessionStorage.setItem('sessionId', "+json.dumps(session)+");")
+            page=self.context.pages[0] if self.context.pages else self.context.new_page()
+            page.goto(TRANSACTIONS,wait_until='domcontentloaded',timeout=30000)
+            client=BrowserClient(page)
+            client.headers.update({'X-GW-APP-ID':'1004','X-GW-APP-MAIN-ID':'1004','X-GW-SESSION-ID':session,
+                                   'Content-Type':'application/json; charset=UTF-8'})
+            config['time_range']=self.time_range
+            day=exporter.datetime.now(exporter.ZoneInfo('Asia/Shanghai')).strftime('%Y-%m-%d')
+            params=exporter.today_params(config,day)
+            result=exporter.check_json(exporter.post(client,config,'list',{'pageNo':1,'pageSize':1,'params':params}).json())
+            exporter.required(exporter.required(result,'data','登录验证'),'transFlwPage','登录验证')
+            refreshed=client.headers['X-GW-SESSION-ID']
+            page.evaluate("value => sessionStorage.setItem('sessionId', value)",refreshed)
+            self.login_page_verified=urlsplit(page.url).fragment.strip('/').startswith('login')
+            self.capture_announced=True;self.set_auth(True)
+            self.emit('已自动验证上次登录仍有效，可直接开始监测。')
+        except exporter.LoginExpired:
+            self.set_auth(False)
+            self.emit('上次登录已过期，请在打开的 Edge 中重新登录并查询交易明细。')
+        except Exception as e:
+            self.set_auth(False)
+            logging.error('自动验证登录未完成：%s',type(e).__name__)
+            self.emit('暂时无法验证上次登录（'+type(e).__name__+'）。可点击“登录”重试，不会清除已保存会话。')
+        finally:self.restoring=False;self.publish_state()
     def check(self):
         self.checking=True;self.publish_state()
         self.last_check_day=exporter.datetime.now(exporter.ZoneInfo('Asia/Shanghai')).date()
@@ -215,6 +256,7 @@ class Worker(threading.Thread):
     def run(self):
         try:
             with sync_playwright() as p:
+                self.restore_session(p)
                 while True:
                     try:cmd=self.commands.get_nowait()
                     except queue.Empty:cmd=None
@@ -252,7 +294,9 @@ class Worker(threading.Thread):
                             pages=self.context.pages
                             if pages:
                                 bank=[page for page in pages if urlsplit(page.url).hostname=='aapw.nbcb.com.cn']
-                                if bank and all(urlsplit(page.url).fragment.strip('/').startswith('login') for page in bank):
+                                if bank and any(not urlsplit(page.url).fragment.strip('/').startswith('login') for page in bank):
+                                    self.login_page_verified=False
+                                if bank and not self.login_page_verified and all(urlsplit(page.url).fragment.strip('/').startswith('login') for page in bank):
                                     self.set_auth(False,'请点击登录按钮重新登录。')
                                 pages[0].wait_for_timeout(200)
                             else:self.context=None;self.set_auth(False,'登录浏览器已关闭。')
@@ -281,7 +325,7 @@ def main():
         except OSError:
             messagebox.showinfo('易收宝导出','程序已经打开，请使用现有窗口。');return
     logging.basicConfig(filename=ROOT/'运行日志.log',level=logging.INFO,encoding='utf-8',format='%(asctime)s %(levelname)s %(message)s')
-    window=tk.Tk();window.title('易收宝自动导出 v1.9')
+    window=tk.Tk();window.title('易收宝自动导出 v2.0')
     window.geometry(f'960x{min(820,max(680,window.winfo_screenheight()-85))}');window.minsize(900,680)
     bg='#F2F5FA';ink='#17263C';muted='#64748B';blue='#2563EB';white='#FFFFFF'
     window.configure(bg=bg)
@@ -307,7 +351,7 @@ def main():
     panel=ttk.Frame(window,padding=(20,16));panel.pack(fill='both',expand=True)
     header=ttk.Frame(panel);header.pack(fill='x',pady=(0,12))
     ttk.Label(header,text='易收宝自动导出',style='Title.TLabel').pack(side='left')
-    ttk.Label(header,text='v1.9  ·  北京时间',style='Muted.TLabel').pack(side='right')
+    ttk.Label(header,text='v2.0  ·  北京时间',style='Muted.TLabel').pack(side='right')
     hero=ttk.Frame(panel,style='Card.TFrame',padding=(20,14));hero.pack(fill='x')
     hero.columnconfigure(0,weight=1);hero.columnconfigure(1,weight=0)
     state_row=ttk.Frame(hero,style='Card.TFrame');state_row.grid(row=0,column=0,sticky='nw')
@@ -324,7 +368,7 @@ def main():
     timer_label=tk.Label(timer_box,textvariable=timer,bg=white,fg=muted,font=('Consolas',38,'bold'));timer_label.pack(anchor='e')
     next_time=tk.StringVar(value='停止状态，不会自动检测')
     tk.Label(hero,textvariable=next_time,bg=white,fg=muted,font=('Microsoft YaHei UI',9)).grid(row=3,column=0,columnspan=2,sticky='w',pady=(8,0))
-    runtime={'monitoring':False,'checking':False,'deadline':None,'next_display':'—','logged_in':False}
+    runtime={'monitoring':False,'checking':False,'deadline':None,'next_display':'—','logged_in':False,'restoring':False}
     buttons=ttk.Frame(panel);buttons.pack(fill='x',pady=(12,8))
     status_box=ttk.Frame(panel,style='Card.TFrame',padding=(12,8));status_box.pack(fill='x',pady=(0,12))
     settings_window=tk.Toplevel(window);settings_window.withdraw();settings_window.title('检测设置')
@@ -449,7 +493,8 @@ def main():
         lamp.itemconfigure(halo,fill='#DCFCE7' if active else '#FEE2E2');lamp.itemconfigure(dot,fill='#16A34A' if active else '#DC2626')
         run_text.configure(fg=color)
         run_label.set('正在检测' if runtime['checking'] else ('运行中' if runtime['monitoring'] else '已停止'))
-        auth_label.set('已登录 · 会话有效' if runtime['logged_in'] else '未登录或已退出 · 自动检测已停止')
+        auth_label.set('正在检查上次登录状态…' if runtime['restoring'] else ('已登录 · 会话有效' if runtime['logged_in'] else '未登录或已退出 · 自动检测已停止'))
+        action_buttons['login'].configure(text='正在验证登录…' if runtime['restoring'] else ('已登录' if runtime['logged_in'] else '登录 / 重新登录'),state='disabled' if runtime['restoring'] else 'normal')
         timer.set(countdown_text(runtime['monitoring'],runtime['checking'],runtime['deadline']))
         timer_label.configure(fg=blue if active else '#94A3B8',font=('Microsoft YaHei UI',28,'bold') if runtime['checking'] else ('Consolas',38,'bold'))
         next_time.set('本轮检测完成后计算下一次时间' if runtime['checking'] else ('下次检测：'+runtime['next_display'] if runtime['monitoring'] else '停止状态，不会自动检测'))

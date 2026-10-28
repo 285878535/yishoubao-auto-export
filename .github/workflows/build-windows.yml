@@ -8,6 +8,7 @@ on:
       - requirements.txt
       - test_ui_logic.py
       - test_incremental.py
+      - test_session_restore.py
       - .github/workflows/build-windows.yml
 permissions:
   contents: read
@@ -22,7 +23,7 @@ jobs:
           architecture: x64
       - run: python -m pip install -r requirements.txt
       - run: python -m compileall -q app.py exporter.py
-      - run: python -m unittest -v test_ui_logic test_incremental
+      - run: python -m unittest -v test_ui_logic test_incremental test_session_restore
       - run: python -c "import app; assert app.validate_interval('5') == 5; assert app.validate_interval('30') == 30"
       - run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name YiShouBao --collect-all playwright --collect-all tzdata app.py
       - shell: pwsh
