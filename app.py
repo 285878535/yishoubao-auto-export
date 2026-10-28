@@ -16,6 +16,8 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import sync_playwright
 import exporter
+import updater
+import webbrowser
 
 LOGIN = 'https://aapw.nbcb.com.cn/ipayPcView/#/login'
 TRANSACTIONS = 'https://aapw.nbcb.com.cn/ipayPcView/#/reconciliationCenter/transaction/transactionDetail'
@@ -325,7 +327,7 @@ def main():
         except OSError:
             messagebox.showinfo('易收宝导出','程序已经打开，请使用现有窗口。');return
     logging.basicConfig(filename=ROOT/'运行日志.log',level=logging.INFO,encoding='utf-8',format='%(asctime)s %(levelname)s %(message)s')
-    window=tk.Tk();window.title('易收宝自动导出 v2.0')
+    window=tk.Tk();window.title('易收宝自动导出 v'+updater.VERSION)
     window.geometry(f'960x{min(820,max(680,window.winfo_screenheight()-85))}');window.minsize(900,680)
     bg='#F2F5FA';ink='#17263C';muted='#64748B';blue='#2563EB';white='#FFFFFF'
     window.configure(bg=bg)
@@ -351,7 +353,57 @@ def main():
     panel=ttk.Frame(window,padding=(20,16));panel.pack(fill='both',expand=True)
     header=ttk.Frame(panel);header.pack(fill='x',pady=(0,12))
     ttk.Label(header,text='易收宝自动导出',style='Title.TLabel').pack(side='left')
-    ttk.Label(header,text='v2.0  ·  北京时间',style='Muted.TLabel').pack(side='right')
+    ttk.Label(header,text='v'+updater.VERSION+'  ·  北京时间',style='Muted.TLabel').pack(side='right')
+    update_events=queue.Queue()
+    update_busy=[False]
+    update_status=tk.StringVar(value='检查更新')
+    def update_settings():
+        dialog=tk.Toplevel(window);dialog.title('GitHub 更新授权');dialog.geometry('560x290');dialog.transient(window)
+        frame=ttk.Frame(dialog,padding=18);frame.pack(fill='both',expand=True)
+        ttk.Label(frame,text='私有仓库需要只读授权，与银行登录无关。').pack(anchor='w')
+        ttk.Label(frame,text='创建 Fine-grained token：仅选择 yishoubao-auto-export，\nRepository permissions → Actions: Read-only。',wraplength=510).pack(anchor='w',pady=8)
+        ttk.Button(frame,text='打开 GitHub 创建令牌',command=lambda:webbrowser.open('https://github.com/settings/personal-access-tokens/new')).pack(anchor='w')
+        token=tk.StringVar();ttk.Entry(frame,textvariable=token,show='*',width=65).pack(fill='x',pady=10)
+        ttk.Label(frame,text='仅存入本机 Windows 凭据管理器，可随时删除。',style='Muted.TLabel').pack(anchor='w')
+        def save():
+            try:updater.save_token(token.get())
+            except Exception as e:messagebox.showerror('更新授权',str(e),parent=dialog);return
+            token.set('');dialog.destroy();check_updates()
+        def forget():
+            try:updater.delete_token()
+            except Exception as e:messagebox.showerror('更新授权',str(e),parent=dialog);return
+            dialog.destroy();messagebox.showinfo('更新授权','已删除本机更新令牌。')
+        row=ttk.Frame(frame);row.pack(fill='x',pady=10)
+        ttk.Button(row,text='保存并检查',command=save).pack(side='left')
+        ttk.Button(row,text='删除授权',command=forget).pack(side='left',padx=8)
+    def check_updates(silent=False):
+        if update_busy[0]:return
+        update_busy[0]=True;update_status.set('正在检查更新…')
+        def task():
+            try:
+                token=updater.load_token()
+                if silent and not token:update_events.put(('skip',None));return
+                update_events.put(('ok',updater.check_update(token),silent))
+            except updater.UpdateError as e:update_events.put(('error',str(e),silent))
+            except Exception:update_events.put(('error','更新检查失败，请检查网络后重试。',silent))
+        threading.Thread(target=task,daemon=True).start()
+    ttk.Button(header,text='更新设置',command=update_settings).pack(side='right',padx=6)
+    ttk.Button(header,textvariable=update_status,command=check_updates).pack(side='right',padx=6)
+    def poll_updates():
+        try:
+            while True:
+                item=update_events.get_nowait();update_busy[0]=False;update_status.set('检查更新')
+                if item[0]=='ok':
+                    info=item[1]
+                    if info:
+                        if messagebox.askyesno('发现新构建',f"发现构建 #{info['run_number']}（{info['sha']}）\n{info['title']}\n\n打开 GitHub 下载页面？\n下载后停止监测并退出旧程序，再运行新版。登录和检测设置会保留。"):
+                            webbrowser.open(info['url'])
+                    elif not item[2]:messagebox.showinfo('检查更新','当前已是最新成功构建。')
+                elif item[0]=='error' and not item[2]:messagebox.showerror('检查更新',item[1])
+        except queue.Empty:pass
+        window.after(250,poll_updates)
+    poll_updates()
+    window.after(3000,lambda:check_updates(True))
     hero=ttk.Frame(panel,style='Card.TFrame',padding=(20,14));hero.pack(fill='x')
     hero.columnconfigure(0,weight=1);hero.columnconfigure(1,weight=0)
     state_row=ttk.Frame(hero,style='Card.TFrame');state_row.grid(row=0,column=0,sticky='nw')
