@@ -329,7 +329,9 @@ def main():
     runtime={'monitoring':False,'checking':False,'deadline':None,'next_display':'—','logged_in':False}
     buttons=ttk.Frame(panel);buttons.pack(fill='x',pady=(12,8))
     status_box=ttk.Frame(panel,style='Card.TFrame',padding=(12,8));status_box.pack(fill='x',pady=(0,12))
-    settings=ttk.Frame(panel,padding=(12,10));settings.pack(fill='x')
+    settings_window=tk.Toplevel(window);settings_window.withdraw();settings_window.title('检测设置')
+    settings_window.transient(window);settings_window.geometry('900x300');settings_window.minsize(880,290)
+    settings=ttk.Frame(settings_window,padding=(18,16));settings.pack(fill='both',expand=True)
     ttk.Label(settings,text='检测设置',font=('Microsoft YaHei UI',10,'bold')).pack(anchor='w',pady=(0,8))
     commands=queue.Queue();events=queue.Queue();worker=Worker(commands,events);worker.start()
     interval_row=ttk.Frame(settings);interval_row.pack(fill='x',pady=(0,8))
@@ -355,7 +357,7 @@ def main():
     def pick_date(value):
         try:original=exporter.datetime.strptime(value.get(),'%Y/%m/%d %H:%M:%S')
         except ValueError:original=exporter.datetime.now()
-        popup=tk.Toplevel(window);popup.title('选择日期');popup.transient(window);popup.grab_set()
+        popup=tk.Toplevel(settings_window);popup.title('选择日期');popup.transient(settings_window);popup.grab_set()
         year=tk.IntVar(value=original.year);month=tk.IntVar(value=original.month)
         nav=ttk.Frame(popup,padding=8);nav.pack(fill='x')
         ttk.Spinbox(nav,from_=2000,to=2100,textvariable=year,width=6).pack(side='left')
@@ -416,13 +418,11 @@ def main():
     ttk.Label(footer,text=str(EXPORTS),style='Muted.TLabel').pack(side='left')
     ttk.Button(footer,text='打开文件夹',command=open_folder).pack(side='right')
     ttk.Label(panel,text='可最小化运行 · 关闭程序、电脑休眠或登录失效时停止自动检测',style='Muted.TLabel').pack(anchor='w',pady=(8,0))
-    settings.pack_forget()
     def toggle_settings():
-        if settings.winfo_manager():
-            settings.pack_forget();settings_button.configure(text='检测设置 ▾')
-        else:
-            settings.pack(fill='x',before=log_header);settings_button.configure(text='收起设置 ▴')
-    settings_button=ttk.Button(buttons,text='检测设置 ▾',command=toggle_settings)
+        settings_window.deiconify();settings_window.lift();settings_window.focus_set()
+    settings_window.protocol('WM_DELETE_WINDOW',settings_window.withdraw)
+    ttk.Button(settings,text='完成',command=settings_window.withdraw).pack(anchor='e',pady=(14,0))
+    settings_button=ttk.Button(buttons,text='检测设置',command=toggle_settings)
     settings_button.pack(side='right')
     ui_day=[today]
     def poll():
