@@ -87,5 +87,26 @@ class IncrementalTests(unittest.TestCase):
             self.assertEqual(r[10].data_type,'s')
             self.assertEqual(r[10].number_format,'@')
 
+    def test_negative_amount_uses_orig_out_trade_id_without_breaking_saved_ids(self):
+        from openpyxl import load_workbook
+
+        rows=[
+            {'交易日期':'2026.12.16','交易时间':'10:00:00','交易通道':'微信',
+             '交易金额':'100.00','手续费':'0.20','实际收入金额':'99.80',
+             '客户备注1':'','平台流水号':'T-POS','第三方支付流水号':'P-1','原交易流水号':'SHOULD-NOT-USE'},
+            {'交易日期':'2026.12.16','交易时间':'10:05:00','交易通道':'微信',
+             '交易金额':'-50.00','手续费':'-0.10','实际收入金额':'-49.90',
+             '客户备注1':'','平台流水号':'T-REFUND-1','第三方支付流水号':'P-2','原交易流水号':'ORIG-FROM-XLS'},
+            {'交易日期':'2026.12.16','交易时间':'10:10:00','交易通道':'支付宝',
+             '交易金额':'-20.00','手续费':'0.00','实际收入金额':'-20.00',
+             '客户备注1':'','平台流水号':'T-REFUND-2','第三方支付流水号':'P-3','原交易流水号':'-'},
+        ]
+        target=self.root/'refund.xlsx'
+        saved_ids=exporter.make_workbook(rows,target,orig_map={'T-REFUND-2':'ORIG-FROM-API'})
+        self.assertEqual(saved_ids,{'T-POS','T-REFUND-1','T-REFUND-2'})
+        sh=load_workbook(target).active
+        data_rows=list(sh.iter_rows(min_row=2))
+        self.assertEqual([r[8].value for r in data_rows],['T-POS','ORIG-FROM-XLS','ORIG-FROM-API'])
+
 
 if __name__=='__main__':unittest.main()
