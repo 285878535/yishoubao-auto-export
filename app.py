@@ -225,7 +225,7 @@ class Worker(threading.Thread):
             logging.error('自动验证登录未完成：%s',type(e).__name__)
             self.emit('暂时无法验证上次登录（'+type(e).__name__+'）。可点击“登录”重试，不会清除已保存会话。')
         finally:self.restoring=False;self.publish_state()
-    def check(self):
+    def check(self,force_export=False):
         self.checking=True;self.publish_state()
         self.last_check_day=exporter.datetime.now(exporter.ZoneInfo('Asia/Shanghai')).date()
         result=None
@@ -236,8 +236,12 @@ class Worker(threading.Thread):
                 raise exporter.LoginExpired('请保持程序打开的 Edge 浏览器运行')
             pages=[p for p in self.context.pages if urlsplit(p.url).hostname=='aapw.nbcb.com.cn']
             if not pages:raise exporter.LoginExpired('请在程序打开的 Edge 中重新登录')
-            self.emit('正在检查所选时间范围…' if self.time_range else '正在检查当天全部交易…')
-            result=exporter.run_once(cfg,BrowserClient(pages[0]),on_report=self.report)
+            if force_export:
+                self.emit('正在立即导出所选时间范围的全部交易…')
+                result=exporter.export_now(cfg,BrowserClient(pages[0]),on_report=self.report)
+            else:
+                self.emit('正在检查所选时间范围…' if self.time_range else '正在检查当天全部交易…')
+                result=exporter.run_once(cfg,BrowserClient(pages[0]),on_report=self.report)
         except (exporter.LoginExpired,FileNotFoundError):
             self.set_auth(False,'请重新登录并查询。')
             self.monitoring=False
@@ -282,9 +286,9 @@ class Worker(threading.Thread):
                         except Exception as e:
                             logging.error('打开 Edge 失败：%s',type(e).__name__)
                             self.emit('无法打开 Edge。请确认已安装 Microsoft Edge，并关闭另一个本工具窗口。')
-                    elif cmd in ('start','once'):
+                    elif cmd in ('start','once','export_now'):
                         if cmd=='start':self.monitoring=True
-                        self.check()
+                        self.check(force_export=(cmd=='export_now'))
                     elif cmd=='stop':self.monitoring=False;self.publish_state();self.emit('已停止监测。')
                     day=exporter.datetime.now(exporter.ZoneInfo('Asia/Shanghai')).date()
                     rollover=self.time_range is None and day!=self.last_check_day
@@ -328,32 +332,45 @@ def main():
             messagebox.showinfo('易收宝导出','程序已经打开，请使用现有窗口。');return
     logging.basicConfig(filename=ROOT/'运行日志.log',level=logging.INFO,encoding='utf-8',format='%(asctime)s %(levelname)s %(message)s')
     window=tk.Tk();window.title('易收宝自动导出 v'+updater.VERSION)
-    window.geometry(f'960x{min(820,max(680,window.winfo_screenheight()-85))}');window.minsize(900,680)
-    bg='#F2F5FA';ink='#17263C';muted='#64748B';blue='#2563EB';white='#FFFFFF'
+    window.geometry(f'1000x{min(840,max(720,window.winfo_screenheight()-80))}');window.minsize(940,700)
+    bg='#F3F6FB';ink='#0F172A';muted='#64748B';blue='#2563EB';white='#FFFFFF';border='#E2E8F0';soft='#F8FAFC'
     window.configure(bg=bg)
     style=ttk.Style(window);style.theme_use('clam')
     style.configure('.',font=('Microsoft YaHei UI',10),background=bg,foreground=ink)
     style.configure('TFrame',background=bg)
     style.configure('TLabel',background=bg,foreground=ink)
-    style.configure('Muted.TLabel',foreground=muted)
-    style.configure('Title.TLabel',font=('Microsoft YaHei UI',17,'bold'))
+    style.configure('Muted.TLabel',background=bg,foreground=muted,font=('Microsoft YaHei UI',9))
+    style.configure('Title.TLabel',background=bg,foreground=ink,font=('Microsoft YaHei UI',17,'bold'))
     style.configure('Card.TFrame',background=white)
-    style.configure('Card.TLabel',background=white)
-    style.configure('TButton',padding=(13,7),background=white,borderwidth=1,relief='flat')
-    style.map('TButton',background=[('active','#EAF0FB')],foreground=[('disabled','#94A3B8')])
-    style.configure('Primary.TButton',background=blue,foreground=white,borderwidth=0)
-    style.map('Primary.TButton',background=[('disabled','#C8D5EC'),('active','#1D4ED8')],foreground=[('disabled','#F8FAFC'),('active',white)])
-    style.configure('Stop.TButton',foreground='#B42318',background='#FFF3F2')
-    style.configure('TEntry',padding=5,fieldbackground=white)
-    style.configure('TSpinbox',padding=4,fieldbackground=white)
-    style.configure('TCombobox',padding=4,fieldbackground=white)
-    style.configure('Treeview',background=white,fieldbackground=white,foreground=ink,rowheight=29,borderwidth=0)
-    style.configure('Treeview.Heading',background='#E9EEF7',foreground=muted,font=('Microsoft YaHei UI',9,'bold'),padding=7,relief='flat')
+    style.configure('Card.TLabel',background=white,foreground=ink)
+    style.configure('CardMuted.TLabel',background=white,foreground=muted,font=('Microsoft YaHei UI',9))
+    style.configure('CardTitle.TLabel',background=white,foreground=ink,font=('Microsoft YaHei UI',10,'bold'))
+    style.configure('TButton',padding=(12,6),background=white,foreground=ink,bordercolor=border,lightcolor=border,darkcolor=border,borderwidth=1,relief='solid')
+    style.map('TButton',background=[('active','#EFF6FF'),('pressed','#DBEAFE')],foreground=[('disabled','#94A3B8')])
+    style.configure('Soft.TButton',padding=(10,5),background=soft,foreground=ink,bordercolor=border,lightcolor=border,darkcolor=border,borderwidth=1,relief='solid')
+    style.map('Soft.TButton',background=[('active','#E2E8F0')],foreground=[('disabled','#94A3B8')])
+    style.configure('Primary.TButton',padding=(16,7),background=blue,foreground=white,bordercolor=blue,lightcolor=blue,darkcolor=blue,borderwidth=1,relief='solid')
+    style.map('Primary.TButton',background=[('disabled','#BFDBFE'),('active','#1D4ED8')],bordercolor=[('disabled','#BFDBFE'),('active','#1D4ED8')],foreground=[('disabled','#F8FAFC'),('active',white)])
+    style.configure('Stop.TButton',padding=(14,7),foreground='#B42318',background='#FEF2F2',bordercolor='#FECACA',lightcolor='#FECACA',darkcolor='#FECACA',borderwidth=1,relief='solid')
+    style.map('Stop.TButton',background=[('disabled','#F8FAFC'),('active','#FEE2E2')],foreground=[('disabled','#94A3B8'),('active','#991B1B')],bordercolor=[('disabled',border),('active','#FCA5A5')])
+    style.configure('TEntry',padding=(6,5),fieldbackground=white,bordercolor=border,lightcolor=border,darkcolor=border)
+    style.configure('TSpinbox',padding=(5,4),fieldbackground=white,bordercolor=border,lightcolor=border,darkcolor=border)
+    style.configure('TCombobox',padding=(6,4),fieldbackground=white,bordercolor=border,lightcolor=border,darkcolor=border)
+    style.map('TCombobox',fieldbackground=[('readonly',white)],selectbackground=[('readonly',white)],selectforeground=[('readonly',ink)])
+    style.configure('Treeview',background=white,fieldbackground=white,foreground=ink,rowheight=30,borderwidth=0,relief='flat')
+    style.configure('Treeview.Heading',background=soft,foreground=muted,font=('Microsoft YaHei UI',9,'bold'),padding=(8,7),relief='flat')
     style.map('Treeview',background=[('selected','#DBEAFE')],foreground=[('selected',ink)])
-    panel=ttk.Frame(window,padding=(20,16));panel.pack(fill='both',expand=True)
+    def make_card(parent,padx=18,pady=14):
+        outer=tk.Frame(parent,bg=white,highlightbackground=border,highlightthickness=1,bd=0)
+        inner=ttk.Frame(outer,style='Card.TFrame',padding=(padx,pady))
+        inner.pack(fill='both',expand=True)
+        return outer,inner
+    panel=ttk.Frame(window,padding=(22,16));panel.pack(fill='both',expand=True)
     header=ttk.Frame(panel);header.pack(fill='x',pady=(0,12))
-    ttk.Label(header,text='易收宝自动导出',style='Title.TLabel').pack(side='left')
-    ttk.Label(header,text='v'+updater.VERSION+'  ·  北京时间',style='Muted.TLabel').pack(side='right')
+    brand=ttk.Frame(header);brand.pack(side='left')
+    tk.Frame(brand,bg=blue,width=5,height=24).pack(side='left',padx=(0,10))
+    ttk.Label(brand,text='易收宝自动导出',style='Title.TLabel').pack(side='left')
+    tk.Label(brand,text='v'+updater.VERSION+' · 北京时间',bg='#E2E8F0',fg='#334155',font=('Microsoft YaHei UI',9),padx=8,pady=2).pack(side='left',padx=(10,0))
     update_events=queue.Queue()
     update_busy=[False]
     update_status=tk.StringVar(value='检查更新')
@@ -374,7 +391,7 @@ def main():
             except Exception as e:messagebox.showerror('更新授权',str(e),parent=dialog);return
             dialog.destroy();messagebox.showinfo('更新授权','已删除本机更新令牌。')
         row=ttk.Frame(frame);row.pack(fill='x',pady=10)
-        ttk.Button(row,text='保存并检查',command=save).pack(side='left')
+        ttk.Button(row,text='保存并检查',style='Primary.TButton',command=save).pack(side='left')
         ttk.Button(row,text='删除授权',command=forget).pack(side='left',padx=8)
     def check_updates(silent=False):
         if update_busy[0]:return
@@ -387,8 +404,8 @@ def main():
             except updater.UpdateError as e:update_events.put(('error',str(e),silent))
             except Exception:update_events.put(('error','更新检查失败，请检查网络后重试。',silent))
         threading.Thread(target=task,daemon=True).start()
-    ttk.Button(header,text='更新设置',command=update_settings).pack(side='right',padx=6)
-    ttk.Button(header,textvariable=update_status,command=check_updates).pack(side='right',padx=6)
+    ttk.Button(header,text='更新设置',style='Soft.TButton',command=update_settings).pack(side='right',padx=(6,0))
+    ttk.Button(header,textvariable=update_status,style='Soft.TButton',command=check_updates).pack(side='right')
     def poll_updates():
         try:
             while True:
@@ -404,97 +421,148 @@ def main():
         window.after(250,poll_updates)
     poll_updates()
     window.after(3000,lambda:check_updates(True))
-    hero=ttk.Frame(panel,style='Card.TFrame',padding=(20,14));hero.pack(fill='x')
-    hero.columnconfigure(0,weight=1);hero.columnconfigure(1,weight=0)
-    state_row=ttk.Frame(hero,style='Card.TFrame');state_row.grid(row=0,column=0,sticky='nw')
-    lamp=tk.Canvas(state_row,width=26,height=26,bg=white,highlightthickness=0)
-    lamp.pack(side='left',padx=(0,8));halo=lamp.create_oval(1,1,25,25,fill='#FEE2E2',outline='');dot=lamp.create_oval(7,7,19,19,fill='#DC2626',outline='')
-    run_label=tk.StringVar(value='已停止')
-    run_text=tk.Label(state_row,textvariable=run_label,bg=white,fg='#B42318',font=('Microsoft YaHei UI',16,'bold'));run_text.pack(side='left')
-    auth_label=tk.StringVar(value='未登录 · 请先登录并查询交易明细')
-    tk.Label(hero,textvariable=auth_label,bg=white,fg=muted,font=('Microsoft YaHei UI',10)).grid(row=1,column=0,sticky='w',pady=(8,0))
-    tk.Label(hero,text='发现新增交易后，导出所选范围的完整列表',bg=white,fg=muted,font=('Microsoft YaHei UI',9)).grid(row=2,column=0,sticky='w',pady=(4,0))
-    timer_box=ttk.Frame(hero,style='Card.TFrame');timer_box.grid(row=0,column=1,rowspan=3,padx=(25,0),sticky='e')
-    tk.Label(timer_box,text='距离下次自动检测',bg=white,fg=muted,font=('Microsoft YaHei UI',10)).pack(anchor='e')
-    timer=tk.StringVar(value='--:--:--')
-    timer_label=tk.Label(timer_box,textvariable=timer,bg=white,fg=muted,font=('Consolas',38,'bold'));timer_label.pack(anchor='e')
-    next_time=tk.StringVar(value='停止状态，不会自动检测')
-    tk.Label(hero,textvariable=next_time,bg=white,fg=muted,font=('Microsoft YaHei UI',9)).grid(row=3,column=0,columnspan=2,sticky='w',pady=(8,0))
-    runtime={'monitoring':False,'checking':False,'deadline':None,'next_display':'—','logged_in':False,'restoring':False}
-    buttons=ttk.Frame(panel);buttons.pack(fill='x',pady=(12,8))
-    status_box=ttk.Frame(panel,style='Card.TFrame',padding=(12,8));status_box.pack(fill='x',pady=(0,12))
-    settings_window=tk.Toplevel(window);settings_window.withdraw();settings_window.title('检测设置')
-    settings_window.transient(window);settings_window.geometry('900x300');settings_window.minsize(880,290)
-    settings=ttk.Frame(settings_window,padding=(18,16));settings.pack(fill='both',expand=True)
-    ttk.Label(settings,text='检测设置',font=('Microsoft YaHei UI',10,'bold')).pack(anchor='w',pady=(0,8))
     commands=queue.Queue();events=queue.Queue();worker=Worker(commands,events);worker.start()
-    interval_row=ttk.Frame(settings);interval_row.pack(fill='x',pady=(0,8))
-    ttk.Label(interval_row,text='随机检测间隔（分钟）：').pack(side='left')
-    low,high=load_intervals()
-    interval_min=tk.StringVar(value=f'{low:g}');interval_max=tk.StringVar(value=f'{high:g}')
-    ttk.Spinbox(interval_row,from_=1,to=1440,textvariable=interval_min,width=6).pack(side='left',padx=6)
-    ttk.Label(interval_row,text='至').pack(side='left')
-    ttk.Spinbox(interval_row,from_=1,to=1440,textvariable=interval_max,width=6).pack(side='left',padx=6)
-    def save_interval():
-        try:low,high=validate_intervals(interval_min.get(),interval_max.get())
-        except (ValueError,TypeError):messagebox.showerror('输入错误','请输入1到1440之间的分钟数，最小值不能大于最大值。');return
-        commands.put(('interval',low,high))
-    ttk.Button(interval_row,text='保存间隔',command=save_interval).pack(side='left')
     selected=load_settings().get('time_range')
-    today=exporter.datetime.now(exporter.ZoneInfo('Asia/Shanghai')).strftime('%Y/%m/%d')
-    range_mode=tk.StringVar(value='自选时间' if selected else '当天')
+    now_cn=exporter.datetime.now(exporter.ZoneInfo('Asia/Shanghai'))
+    today=now_cn.strftime('%Y/%m/%d')
+    yesterday=(now_cn-timedelta(days=1)).strftime('%Y/%m/%d')
+    active_range_text=tk.StringVar(value='当前范围：'+(selected['start']+' 至 '+selected['end'] if selected else '今日（跨天自动更新）'))
+    hero_outer,hero=make_card(panel,padx=20,pady=15);hero_outer.pack(fill='x',pady=(0,12))
+    hero_top=ttk.Frame(hero,style='Card.TFrame');hero_top.pack(fill='x')
+    hero_top.columnconfigure(0,weight=1);hero_top.columnconfigure(1,weight=0)
+    left_info=ttk.Frame(hero_top,style='Card.TFrame');left_info.grid(row=0,column=0,sticky='nw')
+    state_row=ttk.Frame(left_info,style='Card.TFrame');state_row.pack(anchor='w')
+    lamp=tk.Canvas(state_row,width=24,height=24,bg=white,highlightthickness=0)
+    lamp.pack(side='left',padx=(0,8));halo=lamp.create_oval(1,1,23,23,fill='#FEE2E2',outline='');dot=lamp.create_oval(6,6,18,18,fill='#DC2626',outline='')
+    run_label=tk.StringVar(value='已停止')
+    run_text=tk.Label(state_row,textvariable=run_label,bg=white,fg='#B42318',font=('Microsoft YaHei UI',15,'bold'));run_text.pack(side='left')
+    auth_label=tk.StringVar(value='未登录 · 请先登录并查询交易明细')
+    tk.Label(left_info,textvariable=auth_label,bg=white,fg=muted,font=('Microsoft YaHei UI',10)).pack(anchor='w',pady=(6,0))
+    tk.Label(left_info,textvariable=active_range_text,bg='#EFF6FF',fg='#1E40AF',font=('Microsoft YaHei UI',9),padx=8,pady=3).pack(anchor='w',pady=(8,0))
+    timer_box=ttk.Frame(hero_top,style='Card.TFrame');timer_box.grid(row=0,column=1,padx=(24,0),sticky='ne')
+    tk.Label(timer_box,text='距离下次自动检测',bg=white,fg=muted,font=('Microsoft YaHei UI',9)).pack(anchor='e')
+    timer=tk.StringVar(value='--:--:--')
+    timer_label=tk.Label(timer_box,textvariable=timer,bg=white,fg='#94A3B8',font=('Consolas',34,'bold'));timer_label.pack(anchor='e')
+    next_time=tk.StringVar(value='停止状态，不会自动检测')
+    tk.Label(timer_box,textvariable=next_time,bg=white,fg=muted,font=('Microsoft YaHei UI',9)).pack(anchor='e',pady=(2,0))
+    tk.Frame(hero,bg='#EEF2F7',height=1).pack(fill='x',pady=(12,10))
+    buttons=ttk.Frame(hero,style='Card.TFrame');buttons.pack(fill='x')
+    runtime={'monitoring':False,'checking':False,'deadline':None,'next_display':'—','logged_in':False,'restoring':False}
+    cfg_outer,cfg_card=make_card(panel,padx=18,pady=12);cfg_outer.pack(fill='x',pady=(0,10))
+    cfg_head=ttk.Frame(cfg_card,style='Card.TFrame');cfg_head.pack(fill='x',pady=(0,10))
+    ttk.Label(cfg_head,text='检测范围与频率',style='CardTitle.TLabel').pack(side='left')
+    ttk.Label(cfg_head,text='开始监测、立即检查或立即导出时会自动应用当前设置',style='CardMuted.TLabel').pack(side='right')
+    is_yesterday=bool(selected and selected.get('start')==yesterday+' 00:00:00' and selected.get('end')==yesterday+' 23:59:59')
+    range_mode=tk.StringVar(value='昨日' if is_yesterday else ('自选时间' if selected else '今日'))
     start_value=tk.StringVar(value=selected['start'] if selected else today+' 00:00:00')
     end_value=tk.StringVar(value=selected['end'] if selected else today+' 23:59:59')
-    range_panel=ttk.Frame(settings);range_panel.pack(fill='x')
-    ttk.Label(range_panel,text='交易时间：').grid(row=0,column=0,sticky='w')
-    ttk.Combobox(range_panel,textvariable=range_mode,values=['当天','自选时间'],state='readonly',width=10).grid(row=0,column=1,sticky='w',padx=6)
+    range_row=ttk.Frame(cfg_card,style='Card.TFrame');range_row.pack(fill='x',pady=(0,8))
+    ttk.Label(range_row,text='交易时间',style='Card.TLabel',width=8).pack(side='left')
+    mode_box=ttk.Combobox(range_row,textvariable=range_mode,values=['今日','昨日','自选时间'],state='readonly',width=9)
+    mode_box.pack(side='left',padx=(4,10))
+    def on_mode_change(_event=None):
+        mode=range_mode.get()
+        now_dt=exporter.datetime.now(exporter.ZoneInfo('Asia/Shanghai'))
+        if mode=='今日':
+            d=now_dt.strftime('%Y/%m/%d')
+            start_value.set(d+' 00:00:00');end_value.set(d+' 23:59:59')
+            save_range(True)
+        elif mode=='昨日':
+            d=(now_dt-timedelta(days=1)).strftime('%Y/%m/%d')
+            start_value.set(d+' 00:00:00');end_value.set(d+' 23:59:59')
+            save_range(True)
+    mode_box.bind('<<ComboboxSelected>>',on_mode_change)
     def pick_date(value):
         try:original=exporter.datetime.strptime(value.get(),'%Y/%m/%d %H:%M:%S')
         except ValueError:original=exporter.datetime.now()
-        popup=tk.Toplevel(settings_window);popup.title('选择日期');popup.transient(settings_window);popup.grab_set()
+        popup=tk.Toplevel(window);popup.title('选择日期');popup.configure(bg=white);popup.transient(window);popup.grab_set()
         year=tk.IntVar(value=original.year);month=tk.IntVar(value=original.month)
-        nav=ttk.Frame(popup,padding=8);nav.pack(fill='x')
+        nav=ttk.Frame(popup,style='Card.TFrame',padding=(12,10));nav.pack(fill='x')
         ttk.Spinbox(nav,from_=2000,to=2100,textvariable=year,width=6).pack(side='left')
-        ttk.Label(nav,text='年').pack(side='left');ttk.Spinbox(nav,from_=1,to=12,textvariable=month,width=4).pack(side='left');ttk.Label(nav,text='月').pack(side='left')
-        grid=ttk.Frame(popup,padding=8);grid.pack()
+        ttk.Label(nav,text='年',style='Card.TLabel').pack(side='left',padx=(4,8))
+        ttk.Spinbox(nav,from_=1,to=12,textvariable=month,width=4).pack(side='left')
+        ttk.Label(nav,text='月',style='Card.TLabel').pack(side='left',padx=4)
+        grid=ttk.Frame(popup,style='Card.TFrame',padding=(12,4,12,12));grid.pack()
         def choose(day):
-            value.set(f'{year.get():04d}/{month.get():02d}/{day:02d} '+original.strftime('%H:%M:%S'));popup.destroy()
+            value.set(f'{year.get():04d}/{month.get():02d}/{day:02d} '+original.strftime('%H:%M:%S'))
+            range_mode.set('自选时间')
+            popup.destroy()
         def draw(*args):
             try:y=year.get();m=month.get();weeks=calendar.monthcalendar(y,m)
             except (ValueError,tk.TclError):return
             for child in grid.winfo_children():child.destroy()
-            for col,label in enumerate('一二三四五六日'):ttk.Label(grid,text=label).grid(row=0,column=col)
+            for col,label in enumerate('一二三四五六日'):ttk.Label(grid,text=label,style='CardMuted.TLabel').grid(row=0,column=col,pady=(0,4))
             for row,week in enumerate(weeks,1):
                 for col,day in enumerate(week):
-                    if day:ttk.Button(grid,text=str(day),width=3,command=lambda d=day:choose(d)).grid(row=row,column=col,padx=1,pady=1)
+                    if day:ttk.Button(grid,text=str(day),style='Soft.TButton',width=3,command=lambda d=day:choose(d)).grid(row=row,column=col,padx=2,pady=2)
         year.trace_add('write',draw);month.trace_add('write',draw);draw()
-    for row,label,value in [(1,'开始',start_value),(2,'结束',end_value)]:
-        ttk.Label(range_panel,text=label).grid(row=row,column=0,sticky='w',pady=3)
-        ttk.Entry(range_panel,textvariable=value,width=24).grid(row=row,column=1,padx=6,sticky='w')
-        ttk.Button(range_panel,text='选择日期',command=lambda v=value:pick_date(v)).grid(row=row,column=2,padx=6)
-    ttk.Label(range_panel,text='格式：年/月/日 时:分:秒（北京时间）').grid(row=1,column=3,sticky='w',padx=8)
-    def save_range():
+    start_entry=ttk.Entry(range_row,textvariable=start_value,width=20)
+    start_entry.pack(side='left')
+    start_entry.bind('<KeyRelease>',lambda _e:range_mode.set('自选时间'))
+    ttk.Button(range_row,text='日历',style='Soft.TButton',command=lambda:pick_date(start_value)).pack(side='left',padx=(4,8))
+    ttk.Label(range_row,text='至',style='CardMuted.TLabel').pack(side='left',padx=(0,8))
+    end_entry=ttk.Entry(range_row,textvariable=end_value,width=20)
+    end_entry.pack(side='left')
+    end_entry.bind('<KeyRelease>',lambda _e:range_mode.set('自选时间'))
+    ttk.Button(range_row,text='日历',style='Soft.TButton',command=lambda:pick_date(end_value)).pack(side='left',padx=(4,10))
+    saved_range=[selected]
+    def save_range(force=True):
         value=None
-        if range_mode.get()=='自选时间':
+        if range_mode.get()!='今日':
             try:
                 a,b=exporter.validate_range(start_value.get().strip(),end_value.get().strip())
                 value={'start':a.strftime('%Y/%m/%d %H:%M:%S'),'end':b.strftime('%Y/%m/%d %H:%M:%S')}
             except ValueError:
-                messagebox.showerror('时间范围错误','请输入有效日期和时分秒，且开始时间不能晚于结束时间。');return
-        commands.put(('range',value))
-    ttk.Button(range_panel,text='保存时间范围',command=save_range).grid(row=2,column=3,sticky='w',padx=8)
+                messagebox.showerror('时间范围错误','请输入有效日期和时分秒（年/月/日 时:分:秒），且开始时间不能晚于结束时间。');return False
+        if force or value!=saved_range[0]:
+            saved_range[0]=value
+            active_range_text.set('当前范围：'+(value['start']+' 至 '+value['end'] if value else '今日（跨天自动更新）'))
+            commands.put(('range',value))
+        return True
+    ttk.Button(range_row,text='应用时间',style='Soft.TButton',command=lambda:save_range(True)).pack(side='right')
+    interval_row=ttk.Frame(cfg_card,style='Card.TFrame');interval_row.pack(fill='x')
+    ttk.Label(interval_row,text='随机间隔',style='Card.TLabel',width=8).pack(side='left')
+    low,high=load_intervals()
+    saved_interval=[(low,high)]
+    interval_min=tk.StringVar(value=f'{low:g}');interval_max=tk.StringVar(value=f'{high:g}')
+    ttk.Spinbox(interval_row,from_=1,to=1440,textvariable=interval_min,width=6).pack(side='left',padx=(4,6))
+    ttk.Label(interval_row,text='至',style='CardMuted.TLabel').pack(side='left')
+    ttk.Spinbox(interval_row,from_=1,to=1440,textvariable=interval_max,width=6).pack(side='left',padx=6)
+    ttk.Label(interval_row,text='分钟（发现新增交易后导出所选范围完整列表）',style='CardMuted.TLabel').pack(side='left',padx=(2,0))
+    def save_interval(force=True):
+        try:new_low,new_high=validate_intervals(interval_min.get(),interval_max.get())
+        except (ValueError,TypeError):messagebox.showerror('输入错误','请输入1到1440之间的分钟数，最小值不能大于最大值。');return False
+        if force or (new_low,new_high)!=saved_interval[0]:
+            saved_interval[0]=(new_low,new_high)
+            commands.put(('interval',new_low,new_high))
+        return True
+    ttk.Button(interval_row,text='应用间隔',style='Soft.TButton',command=lambda:save_interval(True)).pack(side='right')
+    def trigger_action(cmd):
+        if cmd in ('start','once'):
+            if not save_interval(False) or not save_range(False):return
+        elif cmd=='export_now':
+            if not save_range(False):return
+        commands.put(cmd)
     action_buttons={}
-    for label,cmd in [('未登录（登录）','login'),('开始监测','start'),('立即检查','once'),('停止监测','stop')]:
-        button=ttk.Button(buttons,text=label,style='Primary.TButton' if cmd=='start' else ('Stop.TButton' if cmd=='stop' else 'TButton'),command=lambda c=cmd:commands.put(c));button.pack(side='left',padx=(0,8));action_buttons[cmd]=button
-    action_buttons['start'].configure(state='disabled');action_buttons['once'].configure(state='disabled')
+    for label,cmd in [('未登录（登录）','login'),('开始监测','start'),('立即检查','once'),('立即导出','export_now'),('停止监测','stop')]:
+        button=ttk.Button(buttons,text=label,style='Primary.TButton' if cmd=='start' else ('Stop.TButton' if cmd=='stop' else 'TButton'),command=lambda c=cmd:trigger_action(c))
+        button.pack(side='left',padx=(0,8));action_buttons[cmd]=button
+    action_buttons['start'].configure(state='disabled');action_buttons['once'].configure(state='disabled');action_buttons['export_now'].configure(state='disabled')
+    def open_folder():
+        EXPORTS.mkdir(parents=True,exist_ok=True);os.startfile(EXPORTS)
+    ttk.Button(buttons,text='打开导出目录',style='Soft.TButton',command=open_folder).pack(side='right')
+    status_outer=tk.Frame(panel,bg=white,highlightbackground=border,highlightthickness=1,bd=0)
+    status_outer.pack(fill='x',pady=(0,10))
+    tk.Frame(status_outer,bg=blue,width=4).pack(side='left',fill='y')
     status=tk.StringVar(value='先点击“登录”。无需复制 Cookie 或会话值。')
-    ttk.Label(status_box,textvariable=status,style='Card.TLabel',wraplength=880,justify='left').pack(anchor='w')
-    log_header=ttk.Frame(panel);log_header.pack(fill='x',pady=(12,6))
-    ttk.Label(log_header,text='检测记录',font=('Microsoft YaHei UI',11,'bold')).pack(side='left')
-    ttk.Label(log_header,text='点击记录打开对应文件夹',style='Muted.TLabel').pack(side='right')
-    log_frame=ttk.Frame(panel,height=180);log_frame.pack(fill='x');log_frame.pack_propagate(False)
+    tk.Label(status_outer,textvariable=status,bg=white,fg=ink,font=('Microsoft YaHei UI',9),wraplength=910,justify='left',padx=12,pady=8).pack(side='left',fill='x',expand=True)
+    log_outer,log_card=make_card(panel,padx=14,pady=12);log_outer.pack(fill='both',expand=True)
+    log_header=ttk.Frame(log_card,style='Card.TFrame');log_header.pack(fill='x',pady=(0,8))
+    ttk.Label(log_header,text='检测记录',style='CardTitle.TLabel').pack(side='left')
+    ttk.Label(log_header,text='点击任意记录打开对应文件夹',style='CardMuted.TLabel').pack(side='right')
+    log_frame=ttk.Frame(log_card,style='Card.TFrame');log_frame.pack(fill='both',expand=True)
     logs=ttk.Treeview(log_frame,columns=('time','total','new','result'),show='headings',height=6,selectmode='browse')
-    for key,label,width in [('time','检查时间',175),('total','数据量',70),('new','新增',65),('result','结果',350)]:
+    for key,label,width in [('time','检查时间',175),('total','数据量',75),('new','新增',70),('result','结果',360)]:
         logs.heading(key,text=label);logs.column(key,width=width,anchor='w' if key in ('time','result') else 'center',stretch=key=='result')
     scrollbar=ttk.Scrollbar(log_frame,orient='vertical',command=logs.yview)
     horizontal=ttk.Scrollbar(log_frame,orient='horizontal',command=logs.xview)
@@ -506,31 +574,22 @@ def main():
         if iid and iid in log_targets:
             folder=Path(log_targets[iid]);folder.mkdir(parents=True,exist_ok=True);os.startfile(folder)
     logs.bind('<ButtonRelease-1>',open_log_directory)
-    def open_folder():
-        EXPORTS.mkdir(parents=True,exist_ok=True);os.startfile(EXPORTS)
     footer=ttk.Frame(panel);footer.pack(fill='x',pady=(10,0))
-    ttk.Label(footer,text=str(EXPORTS),style='Muted.TLabel').pack(side='left')
-    ttk.Button(footer,text='打开文件夹',command=open_folder).pack(side='right')
-    ttk.Label(panel,text='可最小化运行 · 关闭程序、电脑休眠或登录失效时停止自动检测',style='Muted.TLabel').pack(anchor='w',pady=(8,0))
-    def toggle_settings():
-        settings_window.deiconify();settings_window.lift();settings_window.focus_set()
-    settings_window.protocol('WM_DELETE_WINDOW',settings_window.withdraw)
-    ttk.Button(settings,text='完成',command=settings_window.withdraw).pack(anchor='e',pady=(14,0))
-    settings_button=ttk.Button(buttons,text='检测设置',command=toggle_settings)
-    settings_button.pack(side='right')
+    ttk.Label(footer,text='导出目录：'+str(EXPORTS),style='Muted.TLabel').pack(side='left')
+    ttk.Label(footer,text='可最小化运行 · 关闭程序、电脑休眠或登录失效时停止',style='Muted.TLabel').pack(side='right')
     ui_day=[today]
     def poll():
         current_day=exporter.datetime.now(exporter.ZoneInfo('Asia/Shanghai')).strftime('%Y/%m/%d')
         if current_day!=ui_day[0]:
             ui_day[0]=current_day
-            if range_mode.get()=='当天':
+            if range_mode.get()=='今日':
                 start_value.set(current_day+' 00:00:00');end_value.set(current_day+' 23:59:59')
         try:
             while True:
                 event=events.get_nowait()
                 if isinstance(event,dict) and event.get('kind')=='auth':
                     ready=event['logged_in'];action_buttons['login'].configure(text='已登录' if ready else '已退出（重新登录）')
-                    action_buttons['start'].configure(state='normal' if ready else 'disabled');action_buttons['once'].configure(state='normal' if ready else 'disabled')
+                    action_buttons['start'].configure(state='normal' if ready else 'disabled');action_buttons['once'].configure(state='normal' if ready else 'disabled');action_buttons['export_now'].configure(state='normal' if ready else 'disabled')
                 elif isinstance(event,dict) and event.get('kind')=='state':
                     runtime.update(event)
                 elif isinstance(event,dict) and event.get('kind')=='log':
@@ -548,11 +607,12 @@ def main():
         auth_label.set('正在检查上次登录状态…' if runtime['restoring'] else ('已登录 · 会话有效' if runtime['logged_in'] else '未登录或已退出 · 自动检测已停止'))
         action_buttons['login'].configure(text='正在验证登录…' if runtime['restoring'] else ('已登录' if runtime['logged_in'] else '登录 / 重新登录'),state='disabled' if runtime['restoring'] else 'normal')
         timer.set(countdown_text(runtime['monitoring'],runtime['checking'],runtime['deadline']))
-        timer_label.configure(fg=blue if active else '#94A3B8',font=('Microsoft YaHei UI',28,'bold') if runtime['checking'] else ('Consolas',38,'bold'))
+        timer_label.configure(fg=blue if active else '#94A3B8',font=('Microsoft YaHei UI',26,'bold') if runtime['checking'] else ('Consolas',34,'bold'))
         next_time.set('本轮检测完成后计算下一次时间' if runtime['checking'] else ('下次检测：'+runtime['next_display'] if runtime['monitoring'] else '停止状态，不会自动检测'))
         if runtime['logged_in']:
             action_buttons['start'].configure(state='disabled' if runtime['monitoring'] or runtime['checking'] else 'normal')
             action_buttons['once'].configure(state='disabled' if runtime['checking'] else 'normal')
+            action_buttons['export_now'].configure(state='disabled' if runtime['checking'] else 'normal')
         action_buttons['stop'].configure(state='normal' if runtime['monitoring'] else 'disabled')
         window.after(200,poll)
     def close():

@@ -230,6 +230,37 @@ def run_once(config, client=None, on_report=None):
     logging.info('已导出%d条完整记录：%s',len(rows),target.name)
     return f'已导出{len(rows)}条：{target}'
 
+def export_now(config, client=None, on_report=None):
+    """忽略增量去重基准，强制导出所选时间范围内的全部交易，且不改写 state.json。"""
+    now=datetime.now(ZoneInfo('Asia/Shanghai')); day=now.strftime('%Y-%m-%d')
+    auth_path=ROOT/'auth.json'
+    if not auth_path.exists(): raise LoginExpired('尚未配置会话，请运行update-login.bat')
+    auth=json.loads(auth_path.read_text(encoding='utf-8'))
+    if not auth.get('session_id'):raise LoginExpired('缺少登录会话，请重新登录并查询')
+    if client is None: client=requests.Session()
+    client.headers.update({'X-GW-APP-ID':'1004','X-GW-APP-MAIN-ID':'1004','X-GW-SESSION-ID':auth['session_id'],
+                           'Content-Type':'application/json; charset=UTF-8'})
+    params=today_params(config,day)
+    orig_map={}
+    ids=list_all(client,config,params,orig_map)
+    folder_name=day if not config.get('time_range') else params['startDateTime']+'_'+params['endDateTime']
+    folder=ROOT/config.get('output_dir','exports')/folder_name
+    if not ids:
+        if on_report:on_report({'total':0,'new':'—','result':'所选时间范围无交易','directory':str(folder)})
+        logging.info('立即导出：所选时间范围无交易')
+        return '所选时间范围无交易'
+    export_params=copy.deepcopy(params);export_params.update(selectFlag=False,outTradeIdList=[])
+    rows=read_export(post(client,config,'export',export_params).content)
+    exported_ids={str(r['平台流水号']) for r in rows}
+    if len(rows)!=len(exported_ids) or not ids.issubset(exported_ids):
+        raise RuntimeError('导出记录缺失或重复，本次未生成文件')
+    folder.mkdir(parents=True,exist_ok=True)
+    target=folder/('交易明细-'+now.strftime('%Y%m%d-%H%M%S')+'.xlsx')
+    make_workbook(rows,target,orig_map)
+    if on_report:on_report({'total':len(rows),'new':'—','result':'已立即导出完整列表','directory':str(folder)})
+    logging.info('已立即导出%d条完整记录：%s',len(rows),target.name)
+    return f'已立即导出{len(rows)}条：{target}'
+
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--setup',action='store_true');args=parser.parse_args()
     if args.setup:

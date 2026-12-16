@@ -108,5 +108,28 @@ class IncrementalTests(unittest.TestCase):
         data_rows=list(sh.iter_rows(min_row=2))
         self.assertEqual([r[8].value for r in data_rows],['T-POS','ORIG-FROM-XLS','ORIG-FROM-API'])
 
+    def test_today_params_applies_selected_time_range(self):
+        cfg={'params':{'shopId':'SHOP-A'},'time_range':{'start':'2026/12/10 08:00:00','end':'2026/12/15 23:59:59'}}
+        params=exporter.today_params(cfg,'2026-12-16')
+        self.assertEqual(params['startDateTime'],'20261210080000')
+        self.assertEqual(params['endDateTime'],'20261215235959')
+        self.assertEqual(params['timeValue'],['20261210080000','20261215235959'])
+        self.assertEqual(params['sumTimeType'],'4')
+
+    def test_export_now_forces_full_export_without_touching_state(self):
+        self.run_round(5)
+        before_state=(self.root/'state.json').read_bytes()
+        reports=[]
+        cfg=dict(self.config,time_range={'start':'2026/12/15 00:00:00','end':'2026/12/15 23:59:59'})
+        msg=exporter.export_now(cfg,on_report=reports.append)
+        self.assertIn('已立即导出5条',msg)
+        self.assertEqual(reports[-1]['total'],5)
+        self.assertEqual(reports[-1]['result'],'已立即导出完整列表')
+        self.assertEqual((self.root/'state.json').read_bytes(),before_state)
+        self.rows=[]
+        msg_empty=exporter.export_now(cfg,on_report=reports.append)
+        self.assertEqual(msg_empty,'所选时间范围无交易')
+        self.assertEqual(reports[-1]['total'],0)
+
 
 if __name__=='__main__':unittest.main()
