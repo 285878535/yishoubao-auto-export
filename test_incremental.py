@@ -60,5 +60,32 @@ class IncrementalTests(unittest.TestCase):
         self.assertEqual((self.root/'state.json').read_bytes(),before)
         self.assertEqual(self.run_round(13)['new'],2)
 
+    def test_workbook_keeps_raw_channel_and_dot_text_datetime(self):
+        from datetime import date
+        from openpyxl import load_workbook
+
+        rows=[
+            {'交易日期':'2026-12-16','交易时间':'21:06:39','交易类型':'主扫动态码',
+             '交易通道':'微信','交易金额':'10.00','手续费':'0.02','实际收入金额':'9.98',
+             '客户备注1':'','平台流水号':'T-2','第三方支付流水号':'P-2'},
+            {'交易日期':'2026/12/16','交易时间':'17:58:15','交易类型':'消费撤销',
+             '交易通道':'银行卡','交易金额':'20.00','手续费':'0.00','实际收入金额':'20.00',
+             '客户备注1':'','平台流水号':'T-1','第三方支付流水号':'P-1'},
+            {'交易日期':'2026.12.16','交易时间':'18:54:01','交易类型':'消费退款',
+             '交易通道':'POS刷卡','交易金额':'30.00','手续费':'0.00','实际收入金额':'30.00',
+             '客户备注1':'','平台流水号':'T-3','第三方支付流水号':'P-3'},
+        ]
+        target=self.root/'out.xlsx'
+        exporter.make_workbook(rows,target)
+        sh=load_workbook(target).active
+        data_rows=list(sh.iter_rows(min_row=2))
+        self.assertEqual([r[6].value for r in data_rows],['银行卡','POS刷卡','微信'])
+        self.assertEqual([r[10].value for r in data_rows],['2026.12.16 17:58:15','2026.12.16 18:54:01','2026.12.16 21:06:39'])
+        for r in data_rows:
+            self.assertEqual(r[0].number_format,'yyyy/mm/dd')
+            self.assertEqual(r[0].value.date() if hasattr(r[0].value,'date') else r[0].value,date(2026,12,16))
+            self.assertEqual(r[10].data_type,'s')
+            self.assertEqual(r[10].number_format,'@')
+
 
 if __name__=='__main__':unittest.main()

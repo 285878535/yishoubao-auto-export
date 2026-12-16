@@ -133,17 +133,14 @@ def read_export(content):
 def make_workbook(rows, target):
     parsed = []
     for row in rows:
-        for key in ['交易日期','交易时间','交易类型','交易通道','交易金额','手续费','实际收入金额','平台流水号','第三方支付流水号']:
+        for key in ['交易日期','交易时间','交易通道','交易金额','手续费','实际收入金额','平台流水号','第三方支付流水号']:
             required(row,key,'导出表格')
         dt = datetime.strptime(str(row['交易日期']).replace('/','.').replace('-','.')+' '+str(row['交易时间']), '%Y.%m.%d %H:%M:%S')
         nums = [None if row[k] in ('', '-', None) else float(Decimal(str(row[k]).replace(',','')))
                 for k in ['交易金额','手续费','实际收入金额']]
-        channel = {'微信':'微信支付','银行卡':'银行卡消费'}.get(row['交易通道'],row['交易通道'])
-        kind = str(row['交易类型'])
-        if '撤销' in kind: channel += '撤销'
-        elif '退款' in kind: channel += '退款'
+        channel = str(row['交易通道'])
         parsed.append([dt.date(),*nums,None,None,channel,str(row.get('客户备注1','')),
-                       str(row['平台流水号']),str(row['第三方支付流水号']),dt])
+                       str(row['平台流水号']),str(row['第三方支付流水号']),dt.strftime('%Y.%m.%d %H:%M:%S')])
     parsed.sort(key=lambda r:r[-1])
     wb=Workbook(); sh=wb.active; sh.title='交易明细'; sh.append(HEADERS)
     for row in parsed: sh.append(row)
@@ -161,7 +158,7 @@ def make_workbook(rows, target):
         c.alignment=Alignment(horizontal='center',vertical='center')
     for row in sh.iter_rows(min_row=2):
         row[0].number_format='yyyy/mm/dd'
-        row[10].number_format='yyyy/mm/dd hh:mm:ss'
+        row[10].data_type='s';row[10].number_format='@'
         for c in row[1:6]: c.number_format='#,##0.00'; c.alignment=Alignment(horizontal='right',vertical='center')
         for c in row[8:10]:
             c.data_type='s';c.number_format='@'
