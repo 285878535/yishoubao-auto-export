@@ -2,17 +2,7 @@ name: Build Windows EXE
 on:
   workflow_dispatch:
   push:
-    paths:
-      - app.py
-      - exporter.py
-      - updater.py
-      - publish_gitee.py
-      - test_updater.py
-      - requirements.txt
-      - test_ui_logic.py
-      - test_incremental.py
-      - test_session_restore.py
-      - .github/workflows/build-windows.yml
+    branches: [main]
 permissions:
   contents: read
 jobs:
@@ -65,10 +55,13 @@ jobs:
   publish:
     needs: build
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
+    runs-on: macos-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - uses: actions/download-artifact@v4
         with:
           name: YiShouBao-Windows-x64
@@ -79,4 +72,4 @@ jobs:
       - name: Publish tested EXE to Gitee
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
-        run: python publish_gitee.py
+        run: python -u publish_gitee.py
