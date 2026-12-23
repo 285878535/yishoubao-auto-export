@@ -1,6 +1,5 @@
 """Read-only build discovery. No bank session or transaction data leaves the app."""
 import ctypes
-from ctypes import wintypes
 import os
 import re
 import requests
@@ -17,13 +16,16 @@ except ImportError:
 class UpdateError(Exception):
     pass
 
-class Credential(ctypes.Structure):
-    _fields_ = [('Flags', wintypes.DWORD), ('Type', wintypes.DWORD),
-                ('TargetName', wintypes.LPWSTR), ('Comment', wintypes.LPWSTR),
-                ('LastWritten', wintypes.FILETIME), ('CredentialBlobSize', wintypes.DWORD),
-                ('CredentialBlob', ctypes.POINTER(ctypes.c_ubyte)), ('Persist', wintypes.DWORD),
-                ('AttributeCount', wintypes.DWORD), ('Attributes', ctypes.c_void_p),
-                ('TargetAlias', wintypes.LPWSTR), ('UserName', wintypes.LPWSTR)]
+if os.name == 'nt':
+    from ctypes import wintypes
+
+    class Credential(ctypes.Structure):
+        _fields_ = [('Flags', wintypes.DWORD), ('Type', wintypes.DWORD),
+                    ('TargetName', wintypes.LPWSTR), ('Comment', wintypes.LPWSTR),
+                    ('LastWritten', wintypes.FILETIME), ('CredentialBlobSize', wintypes.DWORD),
+                    ('CredentialBlob', ctypes.POINTER(ctypes.c_ubyte)), ('Persist', wintypes.DWORD),
+                    ('AttributeCount', wintypes.DWORD), ('Attributes', ctypes.c_void_p),
+                    ('TargetAlias', wintypes.LPWSTR), ('UserName', wintypes.LPWSTR)]
 
 def credential_api():
     if os.name != 'nt':

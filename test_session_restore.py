@@ -57,5 +57,41 @@ class SessionRestoreTests(unittest.TestCase):
         self.worker.restore_session(self.browser)
         self.browser.chromium.launch_persistent_context.assert_not_called()
 
+    def test_captured_syncs_refreshed_session_from_renew_response(self):
+        self.saved_session()
+        before_cfg=(self.root/'config.json').read_bytes()
+        self.worker.logged_in=True
+        response=MagicMock()
+        response.url='https://aapw.nbcb.com.cn/ipayPcView/api/pc/login/session/renew'
+        response.all_headers.return_value={'x-gw-session-id':'renewed-session-42'}
+        self.worker.captured(response)
+        self.assertEqual(json.loads((self.root/'auth.json').read_text(encoding='utf-8'))['session_id'],'renewed-session-42')
+        self.assertEqual((self.root/'config.json').read_bytes(),before_cfg)
+
+    def test_keep_session_alive_renews_and_handles_expiry_or_network_error(self):
+        self.saved_session()
+        self.worker.logged_in=True
+        ok_resp=MagicMock();ok_resp.json.return_value={'body':{'code':'00'}}
+        with patch.object(app,'BrowserClient',return_value=self.client),patch.object(exporter,'post',return_value=ok_resp) as post:
+            self.worker.keep_session_alive(self.page)
+            self.assertEqual(post.call_args.args[1]['base_url'],app.RENEW_API_BASE)
+            self.assertEqual(post.call_args.args[2],'renew')
+        self.assertTrue(self.worker.logged_in)
+
+        with patch.object(app,'BrowserClient',return_value=self.client),patch.object(exporter,'post',side_effect=OSError('net')):
+            self.worker.keep_session_alive(self.page)
+        self.assertTrue(self.worker.logged_in)
+
+        expired_resp=MagicMock();expired_resp.json.return_value={'body':{'code':'110000'}}
+        with patch.object(app,'BrowserClient',return_value=self.client),patch.object(exporter,'post',return_value=expired_resp):
+            self.worker.keep_session_alive(self.page)
+        self.assertFalse(self.worker.logged_in)
+
+    def test_dismiss_idle_prompt_clicks_and_refreshes_timer(self):
+        self.page.evaluate.return_value=True
+        self.worker.last_keepalive=0.0
+        self.assertTrue(self.worker.dismiss_idle_prompt(self.page))
+        self.assertGreater(self.worker.last_keepalive,0.0)
+
 
 if __name__=='__main__':unittest.main()

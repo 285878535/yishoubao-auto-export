@@ -8,11 +8,14 @@ import logging
 import os
 from pathlib import Path
 import queue
+import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 from urllib.parse import urlsplit
+import uuid
 
 from playwright.sync_api import sync_playwright
 import exporter
@@ -21,10 +24,71 @@ import webbrowser
 
 LOGIN = 'https://aapw.nbcb.com.cn/ipayPcView/#/login'
 TRANSACTIONS = 'https://aapw.nbcb.com.cn/ipayPcView/#/reconciliationCenter/transaction/transactionDetail'
-ROOT = Path(os.environ.get('LOCALAPPDATA',str(Path.home()))) / 'YiShouBaoExporter'
+RENEW_API_BASE = 'https://aapw.nbcb.com.cn/ipayPcView/api/pc/login/session'
+KEEPALIVE_INTERVAL = 480
+SILENT_IDLE_GUARD_SCRIPT = """(() => {
+    if (location.origin !== 'https://aapw.nbcb.com.cn') return;
+    const nativeSetTimeout = window.setTimeout.bind(window);
+    let current = nativeSetTimeout;
+    let depth = 0;
+    const guarded = function(fn, delay, ...args) {
+        if (typeof fn === 'function' && Number(delay) >= 600000 && String(fn).includes('长时间停留')) {
+            return 0;
+        }
+        if (depth > 0) {
+            return nativeSetTimeout(fn, delay, ...args);
+        }
+        depth += 1;
+        try {
+            return current.call(this, fn, delay, ...args);
+        } finally {
+            depth -= 1;
+        }
+    };
+    try {
+        Object.defineProperty(window, 'setTimeout', {
+            configurable: true,
+            enumerable: true,
+            get() { return guarded; },
+            set(next) { if (typeof next === 'function' && next !== guarded) current = next; }
+        });
+    } catch (_) {
+        window.setTimeout = guarded;
+    }
+})();"""
+def _default_root():
+    if os.environ.get('LOCALAPPDATA'):
+        return Path(os.environ['LOCALAPPDATA']) / 'YiShouBaoExporter'
+    if sys.platform == 'darwin':
+        return Path.home() / 'Library' / 'Application Support' / 'YiShouBaoExporter'
+    return Path.home() / 'YiShouBaoExporter'
+ROOT = _default_root()
 ROOT.mkdir(parents=True,exist_ok=True)
 EXPORTS = Path.home() / 'Documents' / '易收宝导出'
 exporter.ROOT = ROOT
+UI_FONT = 'PingFang SC' if sys.platform == 'darwin' else 'Microsoft YaHei UI'
+MONO_FONT = 'Menlo' if sys.platform == 'darwin' else 'Consolas'
+
+def open_path(path):
+    if os.name == 'nt':
+        os.startfile(str(path))
+    elif sys.platform == 'darwin':
+        subprocess.Popen(['open', str(path)])
+    else:
+        subprocess.Popen(['xdg-open', str(path)])
+
+def launch_browser_context(p, profile_dir):
+    channels = ('msedge', 'chrome', None) if os.name == 'nt' else ('chrome', 'msedge', None)
+    last_error = None
+    for channel in channels:
+        kwargs = {'headless': False}
+        if channel:
+            kwargs['channel'] = channel
+        try:
+            return p.chromium.launch_persistent_context(str(profile_dir), **kwargs)
+        except Exception as e:
+            last_error = e
+    raise last_error
 
 def parse_capture(url, headers, payload, response):
     """只接收本银行成功的查询响应，绝不把密码或验证码写入文件。"""
@@ -81,14 +145,18 @@ def save_setting(key,value):
     data=load_settings();data[key]=value;exporter.atomic_json(ROOT/'settings.json',data)
 
 class BrowserClient:
-    """在已登录的 Edge 中发送请求，使用浏览器证书与网络配置。"""
+    """在已登录的浏览器中发送请求，使用浏览器证书与网络配置。"""
     def __init__(self,page):self.page=page;self.headers={}
     def post(self,url,json,timeout):
         import requests
         target=urlsplit(url)
         current=urlsplit(self.page.url)
         if target.scheme!='https' or target.hostname!='aapw.nbcb.com.cn' or current.hostname!=target.hostname:
-            raise RuntimeError('请先在程序打开的 Edge 中登录易收宝')
+            raise RuntimeError('请先在程序打开的浏览器中登录易收宝')
+        req_headers=dict(self.headers)
+        req_headers.setdefault('X-GW-NONCE',str(uuid.uuid4()))
+        req_headers.setdefault('X-GW-TIME',str(int(time.time()*1000)))
+        req_headers.setdefault('X-GW-TIME-OFFSET','100')
         result=self.page.evaluate('''async (args) => {
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), args.timeoutMs);
@@ -98,6 +166,8 @@ class BrowserClient:
                     body: JSON.stringify(args.body), credentials: 'include',
                     signal: controller.signal
                 });
+                const refreshed = response.headers.get('x-gw-session-id');
+                if (refreshed) sessionStorage.setItem('sessionId', refreshed);
                 const bytes = new Uint8Array(await response.arrayBuffer());
                 let binary = '';
                 for (let i = 0; i < bytes.length; i += 32768)
@@ -105,7 +175,7 @@ class BrowserClient:
                 return {status: response.status, headers: Object.fromEntries(response.headers),
                         data: btoa(binary)};
             } finally { clearTimeout(timer); }
-        }''',{'url':url,'headers':self.headers,'body':json,'timeoutMs':timeout*1000})
+        }''',{'url':url,'headers':req_headers,'body':json,'timeoutMs':timeout*1000})
         response=requests.Response();response.status_code=result['status'];response.url=url
         response.headers.update(result['headers']);response._content=base64.b64decode(result['data'],validate=True)
         response.encoding='utf-8'
@@ -124,6 +194,8 @@ class Worker(threading.Thread):
         self.next_display='—'
         self.restoring=False
         self.login_page_verified=False
+        self.last_keepalive=0.0
+        self.last_prompt_scan=0.0
     def publish_state(self):
         self.events.put({'kind':'state','monitoring':self.monitoring,'checking':self.checking,
                          'logged_in':self.logged_in,'deadline':self.next_check if self.monitoring else None,
@@ -138,6 +210,7 @@ class Worker(threading.Thread):
     def set_auth(self,logged_in,reason=''):
         changed=self.logged_in!=logged_in
         self.logged_in=logged_in
+        if logged_in:self.last_keepalive=time.monotonic()
         if changed:self.events.put({'kind':'auth','logged_in':logged_in})
         if changed and not logged_in:
             self.monitoring=False;self.capture_announced=False
@@ -151,6 +224,12 @@ class Worker(threading.Thread):
         try:
             # 自动检测正在使用的请求不能反过来改写网页筛选配置或清空基准。
             if self.checking or self.restoring:return
+            u=urlsplit(response.url)
+            if u.scheme=='https' and u.hostname=='aapw.nbcb.com.cn' and u.path.startswith('/ipayPcView/api/'):
+                refreshed=response.all_headers().get('x-gw-session-id')
+                if refreshed and self.logged_in:
+                    exporter.atomic_json(ROOT/'auth.json',{'session_id':refreshed})
+                    self.last_keepalive=time.monotonic()
             if '/pc/transDetail/list' not in response.url:return
             request=response.request
             headers=request.all_headers()
@@ -170,6 +249,49 @@ class Worker(threading.Thread):
             self.set_auth(False,'请重新登录。')
         except Exception:
             self.emit('未能读取查询信息，请登录后在交易明细点击“查询”。')
+    def dismiss_idle_prompt(self,page):
+        """银行前端 15 分钟无 axios 响应会弹出“保持登录”，自动点击以重置前端 19 分钟强退计时器。"""
+        try:
+            clicked=page.evaluate('''() => {
+                const boxes = document.querySelectorAll('.el-message-box__wrapper');
+                for (const box of boxes) {
+                    const style = window.getComputedStyle(box);
+                    if (style.display === 'none' || style.visibility === 'hidden') continue;
+                    const text = box.innerText || '';
+                    if (!text.includes('长时间停留')) continue;
+                    for (const btn of box.querySelectorAll('button')) {
+                        if ((btn.innerText || '').trim() === '保持登录') {
+                            btn.click();
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }''')
+            if clicked:
+                self.last_keepalive=time.monotonic()
+                logging.info('已自动点击银行页面“保持登录”提示以维持会话')
+            return bool(clicked)
+        except Exception:
+            return False
+    def keep_session_alive(self,page):
+        """静默调用银行 /pc/login/session/renew 续期后端会话，防止长间隔下过期。"""
+        auth_path=ROOT/'auth.json'
+        if not auth_path.exists():return
+        self.last_keepalive=time.monotonic()
+        try:
+            session=json.loads(auth_path.read_text(encoding='utf-8')).get('session_id')
+            if not session:return
+            client=BrowserClient(page)
+            client.headers.update({'X-GW-APP-ID':'1004','X-GW-APP-MAIN-ID':'1004','X-GW-SESSION-ID':session,
+                                   'Content-Type':'application/json; charset=UTF-8'})
+            resp=exporter.post(client,{'base_url':RENEW_API_BASE,'timeout_seconds':15},'renew',{})
+            exporter.check_json(resp.json())
+            logging.info('已完成会话静默续期')
+        except exporter.LoginExpired:
+            self.set_auth(False,'会话已过期，请重新登录。')
+        except Exception as e:
+            logging.warning('会话静默续期未完成：%s',type(e).__name__)
     def open_login(self,p):
         self.login_page_verified=False
         self.capture_announced=False
@@ -183,11 +305,12 @@ class Worker(threading.Thread):
                 try:self.context.close()
                 except Exception:pass
                 self.context=None
-        self.context=p.chromium.launch_persistent_context(str(ROOT/'browser-profile'),channel='msedge',headless=False)
+        self.context=launch_browser_context(p, ROOT/'browser-profile')
+        self.context.add_init_script(SILENT_IDLE_GUARD_SCRIPT)
         self.context.on('response',self.captured)
         page=self.context.pages[0] if self.context.pages else self.context.new_page()
         page.goto(LOGIN)
-        self.emit('请在 Edge 完成登录和验证码，进入交易明细，确认筛选范围后点击“查询”。')
+        self.emit('请在打开的浏览器中完成登录和验证码，进入交易明细，确认筛选范围后点击“查询”。')
     def restore_session(self,p):
         """只验证保存的会话，不导出、不改新增基准，也不启动定时监测。"""
         if not (ROOT/'auth.json').exists() or not (ROOT/'config.json').exists():return
@@ -198,10 +321,10 @@ class Worker(threading.Thread):
             config=json.loads((ROOT/'config.json').read_text(encoding='utf-8'))
             session=auth.get('session_id')
             if not session:raise exporter.LoginExpired('未保存有效会话')
-            self.context=p.chromium.launch_persistent_context(str(ROOT/'browser-profile'),channel='msedge',headless=False)
+            self.context=launch_browser_context(p, ROOT/'browser-profile')
             self.context.on('response',self.captured)
-            # 银行用户资料在持久化 localStorage 中；sessionId 则需要在新浏览器进程恢复。
-            self.context.add_init_script("if (location.origin === 'https://aapw.nbcb.com.cn' && !sessionStorage.getItem('sessionId')) sessionStorage.setItem('sessionId', "+json.dumps(session)+");")
+            # 银行用户资料在持久化 localStorage 中；sessionId 则需要在新浏览器进程恢复，同时屏蔽前端长时间停留强退定时器。
+            self.context.add_init_script(SILENT_IDLE_GUARD_SCRIPT + "\nif (location.origin === 'https://aapw.nbcb.com.cn' && !sessionStorage.getItem('sessionId')) sessionStorage.setItem('sessionId', "+json.dumps(session)+");")
             page=self.context.pages[0] if self.context.pages else self.context.new_page()
             page.goto(TRANSACTIONS,wait_until='domcontentloaded',timeout=30000)
             client=BrowserClient(page)
@@ -258,6 +381,7 @@ class Worker(threading.Thread):
             self.checking=False
             next_text=self.schedule_next()
             if result is not None:
+                self.last_keepalive=time.monotonic()
                 self.emit(result+'\n正在监测，下次检查：'+next_text if self.monitoring else '本次检查完成：'+result+'\n当前未开启定时监测。')
     def run(self):
         try:
@@ -284,8 +408,8 @@ class Worker(threading.Thread):
                         if not self.logged_in:self.monitoring=False
                         try:self.open_login(p)
                         except Exception as e:
-                            logging.error('打开 Edge 失败：%s',type(e).__name__)
-                            self.emit('无法打开 Edge。请确认已安装 Microsoft Edge，并关闭另一个本工具窗口。')
+                            logging.error('打开浏览器失败：%s',type(e).__name__)
+                            self.emit('无法打开浏览器。请确认已安装 Chrome 或 Edge，并关闭另一个本工具窗口。')
                     elif cmd in ('start','once','export_now'):
                         if cmd=='start':self.monitoring=True
                         self.check(force_export=(cmd=='export_now'))
@@ -304,6 +428,12 @@ class Worker(threading.Thread):
                                     self.login_page_verified=False
                                 if bank and not self.login_page_verified and all(urlsplit(page.url).fragment.strip('/').startswith('login') for page in bank):
                                     self.set_auth(False,'请点击登录按钮重新登录。')
+                                now_mono=time.monotonic()
+                                if bank and now_mono-self.last_prompt_scan>=2.0:
+                                    self.last_prompt_scan=now_mono
+                                    for page in bank:self.dismiss_idle_prompt(page)
+                                if bank and self.logged_in and now_mono-self.last_keepalive>=KEEPALIVE_INTERVAL:
+                                    self.keep_session_alive(bank[0])
                                 pages[0].wait_for_timeout(200)
                             else:self.context=None;self.set_auth(False,'登录浏览器已关闭。')
                         except Exception:self.context=None;self.set_auth(False,'登录浏览器已关闭。')
@@ -330,21 +460,26 @@ def main():
         try:msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
         except OSError:
             messagebox.showinfo('易收宝导出','程序已经打开，请使用现有窗口。');return
+    else:
+        import fcntl
+        try:fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except OSError:
+            messagebox.showinfo('易收宝导出','程序已经打开，请使用现有窗口。');return
     logging.basicConfig(filename=ROOT/'运行日志.log',level=logging.INFO,encoding='utf-8',format='%(asctime)s %(levelname)s %(message)s')
     window=tk.Tk();window.title('易收宝自动导出 v'+updater.VERSION)
     window.geometry(f'1000x{min(840,max(720,window.winfo_screenheight()-80))}');window.minsize(940,700)
     bg='#F3F6FB';ink='#0F172A';muted='#64748B';blue='#2563EB';white='#FFFFFF';border='#E2E8F0';soft='#F8FAFC'
     window.configure(bg=bg)
     style=ttk.Style(window);style.theme_use('clam')
-    style.configure('.',font=('Microsoft YaHei UI',10),background=bg,foreground=ink)
+    style.configure('.',font=(UI_FONT,10),background=bg,foreground=ink)
     style.configure('TFrame',background=bg)
     style.configure('TLabel',background=bg,foreground=ink)
-    style.configure('Muted.TLabel',background=bg,foreground=muted,font=('Microsoft YaHei UI',9))
-    style.configure('Title.TLabel',background=bg,foreground=ink,font=('Microsoft YaHei UI',17,'bold'))
+    style.configure('Muted.TLabel',background=bg,foreground=muted,font=(UI_FONT,9))
+    style.configure('Title.TLabel',background=bg,foreground=ink,font=(UI_FONT,17,'bold'))
     style.configure('Card.TFrame',background=white)
     style.configure('Card.TLabel',background=white,foreground=ink)
-    style.configure('CardMuted.TLabel',background=white,foreground=muted,font=('Microsoft YaHei UI',9))
-    style.configure('CardTitle.TLabel',background=white,foreground=ink,font=('Microsoft YaHei UI',10,'bold'))
+    style.configure('CardMuted.TLabel',background=white,foreground=muted,font=(UI_FONT,9))
+    style.configure('CardTitle.TLabel',background=white,foreground=ink,font=(UI_FONT,10,'bold'))
     style.configure('TButton',padding=(12,6),background=white,foreground=ink,bordercolor=border,lightcolor=border,darkcolor=border,borderwidth=1,relief='solid')
     style.map('TButton',background=[('active','#EFF6FF'),('pressed','#DBEAFE')],foreground=[('disabled','#94A3B8')])
     style.configure('Soft.TButton',padding=(10,5),background=soft,foreground=ink,bordercolor=border,lightcolor=border,darkcolor=border,borderwidth=1,relief='solid')
@@ -358,7 +493,7 @@ def main():
     style.configure('TCombobox',padding=(6,4),fieldbackground=white,bordercolor=border,lightcolor=border,darkcolor=border)
     style.map('TCombobox',fieldbackground=[('readonly',white)],selectbackground=[('readonly',white)],selectforeground=[('readonly',ink)])
     style.configure('Treeview',background=white,fieldbackground=white,foreground=ink,rowheight=30,borderwidth=0,relief='flat')
-    style.configure('Treeview.Heading',background=soft,foreground=muted,font=('Microsoft YaHei UI',9,'bold'),padding=(8,7),relief='flat')
+    style.configure('Treeview.Heading',background=soft,foreground=muted,font=(UI_FONT,9,'bold'),padding=(8,7),relief='flat')
     style.map('Treeview',background=[('selected','#DBEAFE')],foreground=[('selected',ink)])
     def make_card(parent,padx=18,pady=14):
         outer=tk.Frame(parent,bg=white,highlightbackground=border,highlightthickness=1,bd=0)
@@ -370,7 +505,7 @@ def main():
     brand=ttk.Frame(header);brand.pack(side='left')
     tk.Frame(brand,bg=blue,width=5,height=24).pack(side='left',padx=(0,10))
     ttk.Label(brand,text='易收宝自动导出',style='Title.TLabel').pack(side='left')
-    tk.Label(brand,text='v'+updater.VERSION+' · 北京时间',bg='#E2E8F0',fg='#334155',font=('Microsoft YaHei UI',9),padx=8,pady=2).pack(side='left',padx=(10,0))
+    tk.Label(brand,text='v'+updater.VERSION+' · 北京时间',bg='#E2E8F0',fg='#334155',font=(UI_FONT,9),padx=8,pady=2).pack(side='left',padx=(10,0))
     update_events=queue.Queue()
     update_busy=[False]
     update_status=tk.StringVar(value='检查更新')
@@ -402,12 +537,13 @@ def main():
                     elif not item[2]:messagebox.showinfo('检查更新','暂无可下载的新版本。')
                 elif item[0]=='download':
                     messagebox.showinfo('下载校验通过',f'已保存到 {item[1]}。请等待导出完成、退出旧版后双击新版。')
-                    os.startfile(str(item[1].parent))
+                    open_path(item[1].parent)
                 elif item[0]=='error' and not item[2]:messagebox.showerror('检查更新',item[1])
         except queue.Empty:pass
         window.after(250,poll_updates)
     poll_updates()
-    window.after(3000,lambda:check_updates(True))
+    if os.name=='nt':
+        window.after(3000,lambda:check_updates(True))
     commands=queue.Queue();events=queue.Queue();worker=Worker(commands,events);worker.start()
     selected=load_settings().get('time_range')
     now_cn=exporter.datetime.now(exporter.ZoneInfo('Asia/Shanghai'))
@@ -422,16 +558,16 @@ def main():
     lamp=tk.Canvas(state_row,width=24,height=24,bg=white,highlightthickness=0)
     lamp.pack(side='left',padx=(0,8));halo=lamp.create_oval(1,1,23,23,fill='#FEE2E2',outline='');dot=lamp.create_oval(6,6,18,18,fill='#DC2626',outline='')
     run_label=tk.StringVar(value='已停止')
-    run_text=tk.Label(state_row,textvariable=run_label,bg=white,fg='#B42318',font=('Microsoft YaHei UI',15,'bold'));run_text.pack(side='left')
+    run_text=tk.Label(state_row,textvariable=run_label,bg=white,fg='#B42318',font=(UI_FONT,15,'bold'));run_text.pack(side='left')
     auth_label=tk.StringVar(value='未登录 · 请先登录并查询交易明细')
-    tk.Label(left_info,textvariable=auth_label,bg=white,fg=muted,font=('Microsoft YaHei UI',10)).pack(anchor='w',pady=(6,0))
-    tk.Label(left_info,textvariable=active_range_text,bg='#EFF6FF',fg='#1E40AF',font=('Microsoft YaHei UI',9),padx=8,pady=3).pack(anchor='w',pady=(8,0))
+    tk.Label(left_info,textvariable=auth_label,bg=white,fg=muted,font=(UI_FONT,10)).pack(anchor='w',pady=(6,0))
+    tk.Label(left_info,textvariable=active_range_text,bg='#EFF6FF',fg='#1E40AF',font=(UI_FONT,9),padx=8,pady=3).pack(anchor='w',pady=(8,0))
     timer_box=ttk.Frame(hero_top,style='Card.TFrame');timer_box.grid(row=0,column=1,padx=(24,0),sticky='ne')
-    tk.Label(timer_box,text='距离下次自动检测',bg=white,fg=muted,font=('Microsoft YaHei UI',9)).pack(anchor='e')
+    tk.Label(timer_box,text='距离下次自动检测',bg=white,fg=muted,font=(UI_FONT,9)).pack(anchor='e')
     timer=tk.StringVar(value='--:--:--')
-    timer_label=tk.Label(timer_box,textvariable=timer,bg=white,fg='#94A3B8',font=('Consolas',34,'bold'));timer_label.pack(anchor='e')
+    timer_label=tk.Label(timer_box,textvariable=timer,bg=white,fg='#94A3B8',font=(MONO_FONT,34,'bold'));timer_label.pack(anchor='e')
     next_time=tk.StringVar(value='停止状态，不会自动检测')
-    tk.Label(timer_box,textvariable=next_time,bg=white,fg=muted,font=('Microsoft YaHei UI',9)).pack(anchor='e',pady=(2,0))
+    tk.Label(timer_box,textvariable=next_time,bg=white,fg=muted,font=(UI_FONT,9)).pack(anchor='e',pady=(2,0))
     tk.Frame(hero,bg='#EEF2F7',height=1).pack(fill='x',pady=(12,10))
     buttons=ttk.Frame(hero,style='Card.TFrame');buttons.pack(fill='x')
     runtime={'monitoring':False,'checking':False,'deadline':None,'next_display':'—','logged_in':False,'restoring':False}
@@ -536,13 +672,13 @@ def main():
         button.pack(side='left',padx=(0,8));action_buttons[cmd]=button
     action_buttons['start'].configure(state='disabled');action_buttons['once'].configure(state='disabled');action_buttons['export_now'].configure(state='disabled')
     def open_folder():
-        EXPORTS.mkdir(parents=True,exist_ok=True);os.startfile(EXPORTS)
+        EXPORTS.mkdir(parents=True,exist_ok=True);open_path(EXPORTS)
     ttk.Button(buttons,text='打开导出目录',style='Soft.TButton',command=open_folder).pack(side='right')
     status_outer=tk.Frame(panel,bg=white,highlightbackground=border,highlightthickness=1,bd=0)
     status_outer.pack(fill='x',pady=(0,10))
     tk.Frame(status_outer,bg=blue,width=4).pack(side='left',fill='y')
     status=tk.StringVar(value='先点击“登录”。无需复制 Cookie 或会话值。')
-    tk.Label(status_outer,textvariable=status,bg=white,fg=ink,font=('Microsoft YaHei UI',9),wraplength=910,justify='left',padx=12,pady=8).pack(side='left',fill='x',expand=True)
+    tk.Label(status_outer,textvariable=status,bg=white,fg=ink,font=(UI_FONT,9),wraplength=910,justify='left',padx=12,pady=8).pack(side='left',fill='x',expand=True)
     log_outer,log_card=make_card(panel,padx=14,pady=12);log_outer.pack(fill='both',expand=True)
     log_header=ttk.Frame(log_card,style='Card.TFrame');log_header.pack(fill='x',pady=(0,8))
     ttk.Label(log_header,text='检测记录',style='CardTitle.TLabel').pack(side='left')
@@ -559,7 +695,7 @@ def main():
     def open_log_directory(event):
         iid=logs.identify_row(event.y)
         if iid and iid in log_targets:
-            folder=Path(log_targets[iid]);folder.mkdir(parents=True,exist_ok=True);os.startfile(folder)
+            folder=Path(log_targets[iid]);folder.mkdir(parents=True,exist_ok=True);open_path(folder)
     logs.bind('<ButtonRelease-1>',open_log_directory)
     footer=ttk.Frame(panel);footer.pack(fill='x',pady=(10,0))
     ttk.Label(footer,text='导出目录：'+str(EXPORTS),style='Muted.TLabel').pack(side='left')
@@ -594,7 +730,7 @@ def main():
         auth_label.set('正在检查上次登录状态…' if runtime['restoring'] else ('已登录 · 会话有效' if runtime['logged_in'] else '未登录或已退出 · 自动检测已停止'))
         action_buttons['login'].configure(text='正在验证登录…' if runtime['restoring'] else ('已登录' if runtime['logged_in'] else '登录 / 重新登录'),state='disabled' if runtime['restoring'] else 'normal')
         timer.set(countdown_text(runtime['monitoring'],runtime['checking'],runtime['deadline']))
-        timer_label.configure(fg=blue if active else '#94A3B8',font=('Microsoft YaHei UI',26,'bold') if runtime['checking'] else ('Consolas',34,'bold'))
+        timer_label.configure(fg=blue if active else '#94A3B8',font=(UI_FONT,26,'bold') if runtime['checking'] else (MONO_FONT,34,'bold'))
         next_time.set('本轮检测完成后计算下一次时间' if runtime['checking'] else ('下次检测：'+runtime['next_display'] if runtime['monitoring'] else '停止状态，不会自动检测'))
         if runtime['logged_in']:
             action_buttons['start'].configure(state='disabled' if runtime['monitoring'] or runtime['checking'] else 'normal')

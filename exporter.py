@@ -95,7 +95,7 @@ def post(client, config, route, body):
         atomic_json(ROOT/'auth.json',{'session_id':refreshed})
     return r
 
-def list_all(client, config, params, orig_map=None):
+def list_all(client, config, params, orig_map=None, note_map=None):
     rows = []; page = 1; total = None
     while True:
         body = check_json(post(client,config,'list',{'pageNo':page,'pageSize':100,'params':params}).json())
@@ -120,6 +120,11 @@ def list_all(client, config, params, orig_map=None):
             orig = str(r.get('origOutTradeId') or '').strip()
             if orig and orig != '-':
                 orig_map[str(r['outTradeId'])] = orig
+    if note_map is not None:
+        for r in rows:
+            note = str(r.get('merchantNote') or '').strip()
+            if note and note != '-':
+                note_map[str(r['outTradeId'])] = note
     return set(ids)
 
 def read_export(content):
@@ -135,8 +140,9 @@ def read_export(content):
                     if sheet.cell_value(n,header.index('平台流水号'))]
     raise RuntimeError('导出文件缺少交易字段')
 
-def make_workbook(rows, target, orig_map=None):
+def make_workbook(rows, target, orig_map=None, note_map=None):
     orig_map = orig_map or {}
+    note_map = note_map or {}
     saved_ids = set()
     parsed = []
     for row in rows:
@@ -149,12 +155,17 @@ def make_workbook(rows, target, orig_map=None):
         trade_id = str(row['平台流水号'])
         saved_ids.add(trade_id)
         display_trade_id = trade_id
+        remark = str(row.get('客户备注1',''))
         if nums[0] is not None and nums[0] < 0:
             orig_id = next((s for v in (row.get('origOutTradeId'), row.get('原交易流水号'), orig_map.get(trade_id))
                             if (s := str(v or '').strip()) and s != '-'), '')
             if orig_id:
                 display_trade_id = orig_id
-        parsed.append([dt.date(),*nums,None,None,channel,str(row.get('客户备注1','')),
+            merchant_note = next((s for v in (row.get('商户备注'), row.get('merchantNote'), note_map.get(trade_id))
+                                  if (s := str(v or '').strip()) and s != '-'), '')
+            if merchant_note:
+                remark = merchant_note
+        parsed.append([dt.date(),*nums,None,None,channel,remark,
                        display_trade_id,str(row['第三方支付流水号']),dt.strftime('%Y.%m.%d %H:%M:%S')])
     parsed.sort(key=lambda r:r[-1])
     wb=Workbook(); sh=wb.active; sh.title='交易明细'; sh.append(HEADERS)
@@ -199,8 +210,8 @@ def run_once(config, client=None, on_report=None):
                            'Content-Type':'application/json; charset=UTF-8'})
     params=today_params(config,day)
     range_key=params['startDateTime']+'_'+params['endDateTime']
-    orig_map={}
-    ids=list_all(client,config,params,orig_map)
+    orig_map={}; note_map={}
+    ids=list_all(client,config,params,orig_map,note_map)
     state_path=ROOT/'state.json'
     state=json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else {}
     scope_key=hashlib.sha256(json.dumps(query_scope(params),sort_keys=True,ensure_ascii=False).encode()).hexdigest()
@@ -224,7 +235,7 @@ def run_once(config, client=None, on_report=None):
         raise RuntimeError('导出记录缺失或重复，本次不更新已处理状态')
     folder.mkdir(parents=True,exist_ok=True)
     target=folder/('交易明细-'+now.strftime('%Y%m%d-%H%M%S')+'.xlsx')
-    saved_ids=make_workbook(rows,target,orig_map)
+    saved_ids=make_workbook(rows,target,orig_map,note_map)
     atomic_json(state_path,{'day':day,'range_key':range_key,'scope_key':scope_key,'ids':sorted(saved_ids),'checked_ids':sorted(saved_ids),'last_export':str(target),'exported_at':now.isoformat()})
     if on_report:on_report({'total':len(rows),'new':len(saved_ids-previous_check) if has_baseline else '—','result':'已导出完整列表' if has_baseline else '建立基准，已导出完整列表','directory':str(folder)})
     logging.info('已导出%d条完整记录：%s',len(rows),target.name)
@@ -241,8 +252,8 @@ def export_now(config, client=None, on_report=None):
     client.headers.update({'X-GW-APP-ID':'1004','X-GW-APP-MAIN-ID':'1004','X-GW-SESSION-ID':auth['session_id'],
                            'Content-Type':'application/json; charset=UTF-8'})
     params=today_params(config,day)
-    orig_map={}
-    ids=list_all(client,config,params,orig_map)
+    orig_map={}; note_map={}
+    ids=list_all(client,config,params,orig_map,note_map)
     folder_name=day if not config.get('time_range') else params['startDateTime']+'_'+params['endDateTime']
     folder=ROOT/config.get('output_dir','exports')/folder_name
     if not ids:
@@ -256,7 +267,7 @@ def export_now(config, client=None, on_report=None):
         raise RuntimeError('导出记录缺失或重复，本次未生成文件')
     folder.mkdir(parents=True,exist_ok=True)
     target=folder/('交易明细-'+now.strftime('%Y%m%d-%H%M%S')+'.xlsx')
-    make_workbook(rows,target,orig_map)
+    make_workbook(rows,target,orig_map,note_map)
     if on_report:on_report({'total':len(rows),'new':'—','result':'已立即导出完整列表','directory':str(folder)})
     logging.info('已立即导出%d条完整记录：%s',len(rows),target.name)
     return f'已立即导出{len(rows)}条：{target}'
@@ -275,6 +286,10 @@ def main():
         import msvcrt
         lock.seek(0);lock.write(b'0');lock.flush();lock.seek(0)
         try: msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+        except OSError: return 0
+    else:
+        import fcntl
+        try: fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
         except OSError: return 0
     try:
         config=json.loads((ROOT/'config.json').read_text(encoding='utf-8'))
