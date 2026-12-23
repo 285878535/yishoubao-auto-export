@@ -77,11 +77,11 @@ def open_path(path):
     else:
         subprocess.Popen(['xdg-open', str(path)])
 
-def launch_browser_context(p, profile_dir):
+def launch_browser_context(p, profile_dir, headless=False):
     channels = ('msedge', 'chrome', None) if os.name == 'nt' else ('chrome', 'msedge', None)
     last_error = None
     for channel in channels:
-        kwargs = {'headless': False}
+        kwargs = {'headless': headless}
         if channel:
             kwargs['channel'] = channel
         try:
@@ -194,6 +194,7 @@ class Worker(threading.Thread):
         self.next_display='—'
         self.restoring=False
         self.login_page_verified=False
+        self.headless=False
         self.last_keepalive=0.0
         self.last_prompt_scan=0.0
     def publish_state(self):
@@ -246,7 +247,7 @@ class Worker(threading.Thread):
             self.set_auth(True)
             if not self.capture_announced:
                 self.capture_announced=True
-                self.emit('登录和查询范围已获取。可以开始监测。')
+                self.emit('登录和查询范围已获取。可以开始监测（关闭浏览器后也会自动在后台保持运行）。')
         except exporter.LoginExpired:
             self.set_auth(False,'请重新登录。')
         except Exception:
@@ -297,6 +298,10 @@ class Worker(threading.Thread):
     def open_login(self,p):
         self.login_page_verified=False
         self.capture_announced=False
+        if self.context and self.headless:
+            try:self.context.close()
+            except Exception:pass
+            self.context=None;self.headless=False
         if self.context:
             try:
                 page=self.context.pages[0] if self.context.pages else self.context.new_page()
@@ -307,23 +312,66 @@ class Worker(threading.Thread):
                 try:self.context.close()
                 except Exception:pass
                 self.context=None
-        self.context=launch_browser_context(p, ROOT/'browser-profile')
+        self.context=launch_browser_context(p, ROOT/'browser-profile', headless=False)
+        self.headless=False
         self.context.add_init_script(SILENT_IDLE_GUARD_SCRIPT)
         self.context.on('response',self.captured)
         page=self.context.pages[0] if self.context.pages else self.context.new_page()
         page.goto(LOGIN)
         self.emit('请在打开的浏览器中完成登录和验证码，进入交易明细，确认筛选范围后点击“查询”。')
+    def recover_background_context(self,p,old_context=None):
+        """用户关闭可见浏览器窗口后，自动在后台无头模式接管当前会话，避免误关导致退出登录。"""
+        if old_context is not None:
+            try:old_context.close()
+            except Exception:pass
+        if not self.logged_in or not (ROOT/'auth.json').exists():return False
+        try:
+            session=json.loads((ROOT/'auth.json').read_text(encoding='utf-8')).get('session_id')
+            if not session:return False
+            if self.context:
+                try:self.context.close()
+                except Exception:pass
+                self.context=None
+            last_err=None
+            for attempt in range(3):
+                try:
+                    self.context=launch_browser_context(p, ROOT/'browser-profile', headless=True)
+                    break
+                except Exception as err:
+                    last_err=err
+                    time.sleep(0.5*(attempt+1))
+            if not self.context:
+                raise last_err or RuntimeError('无法启动后台浏览器')
+            self.headless=True
+            self.context.on('response',self.captured)
+            self.context.add_init_script(SILENT_IDLE_GUARD_SCRIPT + "\nif (location.origin === 'https://aapw.nbcb.com.cn' && !sessionStorage.getItem('sessionId')) sessionStorage.setItem('sessionId', "+json.dumps(session)+");")
+            page=self.context.pages[0] if self.context.pages else self.context.new_page()
+            page.goto(TRANSACTIONS,wait_until='domcontentloaded',timeout=30000)
+            page.evaluate("value => sessionStorage.setItem('sessionId', value)",session)
+            self.login_page_verified=urlsplit(page.url).fragment.strip('/').startswith('login')
+            self.last_keepalive=time.monotonic()
+            logging.info('浏览器窗口已关闭，已自动切换至后台无头模式继续运行')
+            self.emit('浏览器窗口已关闭，已自动切换至后台静默运行，监测与保活不受影响。')
+            return True
+        except Exception as e:
+            logging.warning('切换后台无头模式失败：%s: %s',type(e).__name__,str(e)[:160])
+            if self.context:
+                try:self.context.close()
+                except Exception:pass
+                self.context=None;self.headless=False
+            return False
     def restore_session(self,p):
         """只验证保存的会话，不导出、不改新增基准，也不启动定时监测。"""
         if not (ROOT/'auth.json').exists() or not (ROOT/'config.json').exists():return
         self.restoring=True;self.publish_state()
-        self.emit('正在自动检查上次登录状态…')
+        self.emit('正在后台自动检查上次登录状态…')
         try:
             auth=json.loads((ROOT/'auth.json').read_text(encoding='utf-8'))
             config=json.loads((ROOT/'config.json').read_text(encoding='utf-8'))
             session=auth.get('session_id')
             if not session:raise exporter.LoginExpired('未保存有效会话')
-            self.context=launch_browser_context(p, ROOT/'browser-profile')
+            self.context=launch_browser_context(p, ROOT/'browser-profile', headless=True)
+            self.headless=True
             self.context.on('response',self.captured)
             # 银行用户资料在持久化 localStorage 中；sessionId 则需要在新浏览器进程恢复，同时屏蔽前端长时间停留强退定时器。
             self.context.add_init_script(SILENT_IDLE_GUARD_SCRIPT + "\nif (location.origin === 'https://aapw.nbcb.com.cn' && !sessionStorage.getItem('sessionId')) sessionStorage.setItem('sessionId', "+json.dumps(session)+");")
@@ -341,11 +389,19 @@ class Worker(threading.Thread):
             page.evaluate("value => sessionStorage.setItem('sessionId', value)",refreshed)
             self.login_page_verified=urlsplit(page.url).fragment.strip('/').startswith('login')
             self.capture_announced=True;self.set_auth(True)
-            self.emit('已自动验证上次登录仍有效，可直接开始监测。')
+            self.emit('已自动验证上次登录仍有效（后台静默运行），可直接开始监测。')
         except exporter.LoginExpired:
+            if self.context:
+                try:self.context.close()
+                except Exception:pass
+                self.context=None;self.headless=False
             self.set_auth(False)
-            self.emit('上次登录已过期，请在打开的 Edge 中重新登录并查询交易明细。')
+            self.emit('上次登录已过期，请点击“登录”重新登录并查询交易明细。')
         except Exception as e:
+            if self.context:
+                try:self.context.close()
+                except Exception:pass
+                self.context=None;self.headless=False
             self.set_auth(False)
             logging.error('自动验证登录未完成：%s',type(e).__name__)
             self.emit('暂时无法验证上次登录（'+type(e).__name__+'）。可点击“登录”重试，不会清除已保存会话。')
@@ -437,8 +493,14 @@ class Worker(threading.Thread):
                                 if bank and self.logged_in and now_mono-self.last_keepalive>=KEEPALIVE_INTERVAL:
                                     self.keep_session_alive(bank[0])
                                 pages[0].wait_for_timeout(200)
-                            else:self.context=None;self.set_auth(False,'登录浏览器已关闭。')
-                        except Exception:self.context=None;self.set_auth(False,'登录浏览器已关闭。')
+                            else:
+                                old_ctx=self.context;self.context=None
+                                if not self.recover_background_context(p,old_ctx):
+                                    self.set_auth(False,'登录浏览器已关闭。')
+                        except Exception:
+                            old_ctx=self.context;self.context=None
+                            if not self.recover_background_context(p,old_ctx):
+                                self.set_auth(False,'登录浏览器已关闭。')
                     else:time.sleep(.2)
                 if self.context:
                     try:self.context.close()

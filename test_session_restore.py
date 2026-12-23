@@ -93,5 +93,24 @@ class SessionRestoreTests(unittest.TestCase):
         self.assertTrue(self.worker.dismiss_idle_prompt(self.page))
         self.assertGreater(self.worker.last_keepalive,0.0)
 
+    def test_recover_background_context_keeps_login_and_monitoring_alive(self):
+        self.saved_session()
+        self.worker.logged_in=True
+        self.worker.monitoring=True
+        self.assertTrue(self.worker.recover_background_context(self.browser))
+        self.assertTrue(self.worker.logged_in)
+        self.assertTrue(self.worker.monitoring)
+        self.assertTrue(self.worker.headless)
+        self.assertTrue(self.browser.chromium.launch_persistent_context.call_args.kwargs['headless'])
+
+    def test_open_login_replaces_headless_context_with_visible_browser(self):
+        old_ctx=MagicMock()
+        self.worker.context=old_ctx
+        self.worker.headless=True
+        self.worker.open_login(self.browser)
+        old_ctx.close.assert_called_once()
+        self.assertFalse(self.worker.headless)
+        self.assertFalse(self.browser.chromium.launch_persistent_context.call_args.kwargs['headless'])
+
 
 if __name__=='__main__':unittest.main()
