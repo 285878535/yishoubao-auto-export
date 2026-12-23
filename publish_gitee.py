@@ -33,14 +33,14 @@ def upload(host):
     url += f"/{int(release['id'])}/attach_files"
     result = subprocess.run([
         'curl', '--silent', '--show-error', '--http1.1', '--connect-timeout', '15',
-        '--max-time', '270', '--speed-limit', '4096', '--speed-time', '45',
+        '--max-time', '3000', '--speed-limit', '512', '--speed-time', '300',
         '--header', '@-', '--form', f'file=@{exe};type=application/octet-stream',
         '--output', os.devnull, '--write-out', '%{http_code} %{size_upload} %{time_total}',
         url], input='Authorization: ' + auth['Authorization'] + '\n',
         text=True, stdout=subprocess.PIPE)
     print(host, 'curl exit', result.returncode, 'HTTP, bytes, seconds:', result.stdout)
 
-for host in ('api.gitee.com', 'gitee.com', 'api.gitee.com', None):
+for host in ('api.gitee.com', 'gitee.com', None):
     if not release or f'SHA256: {digest}' not in release['body']:
         raise SystemExit('Release missing or checksum mismatch')
     if any(a['name'] == exe.name for a in release['assets']):
