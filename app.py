@@ -374,37 +374,21 @@ def main():
     update_events=queue.Queue()
     update_busy=[False]
     update_status=tk.StringVar(value='检查更新')
-    def update_settings():
-        dialog=tk.Toplevel(window);dialog.title('GitHub 更新授权');dialog.geometry('560x290');dialog.transient(window)
-        frame=ttk.Frame(dialog,padding=18);frame.pack(fill='both',expand=True)
-        ttk.Label(frame,text='私有仓库需要只读授权，与银行登录无关。').pack(anchor='w')
-        ttk.Label(frame,text='创建 Fine-grained token：仅选择 yishoubao-auto-export，\nRepository permissions → Actions: Read-only。',wraplength=510).pack(anchor='w',pady=8)
-        ttk.Button(frame,text='打开 GitHub 创建令牌',command=lambda:webbrowser.open('https://github.com/settings/personal-access-tokens/new')).pack(anchor='w')
-        token=tk.StringVar();ttk.Entry(frame,textvariable=token,show='*',width=65).pack(fill='x',pady=10)
-        ttk.Label(frame,text='仅存入本机 Windows 凭据管理器，可随时删除。',style='Muted.TLabel').pack(anchor='w')
-        def save():
-            try:updater.save_token(token.get())
-            except Exception as e:messagebox.showerror('更新授权',str(e),parent=dialog);return
-            token.set('');dialog.destroy();check_updates()
-        def forget():
-            try:updater.delete_token()
-            except Exception as e:messagebox.showerror('更新授权',str(e),parent=dialog);return
-            dialog.destroy();messagebox.showinfo('更新授权','已删除本机更新令牌。')
-        row=ttk.Frame(frame);row.pack(fill='x',pady=10)
-        ttk.Button(row,text='保存并检查',style='Primary.TButton',command=save).pack(side='left')
-        ttk.Button(row,text='删除授权',command=forget).pack(side='left',padx=8)
-    def check_updates(silent=False):
+    def check_updates(silent=False, download=None):
         if update_busy[0]:return
-        update_busy[0]=True;update_status.set('正在检查更新…')
+        update_busy[0]=True
+        update_status.set('正在下载…' if download else '检查中…')
         def task():
             try:
-                token=updater.load_token()
-                if silent and not token:update_events.put(('skip',None));return
-                update_events.put(('ok',updater.check_update(token),silent))
+                if download:
+                    path=updater.download(download,Path.home()/'Downloads')
+                    update_events.put(('download',path,False))
+                else:
+                    update_events.put(('ok',updater.domestic_update(),silent))
             except updater.UpdateError as e:update_events.put(('error',str(e),silent))
-            except Exception:update_events.put(('error','更新检查失败，请检查网络后重试。',silent))
+            except Exception:update_events.put(('error','无法连接 Gitee 或保存更新，请检查网络和下载目录。',silent))
         threading.Thread(target=task,daemon=True).start()
-    ttk.Button(header,text='更新设置',style='Soft.TButton',command=update_settings).pack(side='right',padx=(6,0))
+    ttk.Button(header,text='发行版',style='Soft.TButton',command=lambda:webbrowser.open(updater.SITE+'/releases')).pack(side='right',padx=(6,0))
     ttk.Button(header,textvariable=update_status,style='Soft.TButton',command=check_updates).pack(side='right')
     def poll_updates():
         try:
@@ -413,9 +397,12 @@ def main():
                 if item[0]=='ok':
                     info=item[1]
                     if info:
-                        if messagebox.askyesno('发现新构建',f"发现构建 #{info['run_number']}（{info['sha']}）\n{info['title']}\n\n打开 GitHub 下载页面？\n下载后停止监测并退出旧程序，再运行新版。登录和检测设置会保留。"):
-                            webbrowser.open(info['url'])
-                    elif not item[2]:messagebox.showinfo('检查更新','当前已是最新成功构建。')
+                        if messagebox.askyesno('发现新版',f"易收宝 {info['tag']} 已发布，是否从 Gitee 下载并校验？"):
+                            check_updates(download=info)
+                    elif not item[2]:messagebox.showinfo('检查更新','暂无可下载的新版本。')
+                elif item[0]=='download':
+                    messagebox.showinfo('下载校验通过',f'已保存到 {item[1]}。请等待导出完成、退出旧版后双击新版。')
+                    os.startfile(str(item[1].parent))
                 elif item[0]=='error' and not item[2]:messagebox.showerror('检查更新',item[1])
         except queue.Empty:pass
         window.after(250,poll_updates)

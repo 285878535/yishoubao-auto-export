@@ -41,3 +41,22 @@ class UpdateTests(unittest.TestCase):
             updater.delete_token();updater.CREDENTIAL_TARGET=old
 
 if __name__=='__main__':unittest.main()
+
+class DomesticTests(unittest.TestCase):
+    def test_filter(self):
+        r=Mock()
+        item=dict(tag_name='v2.2.30',body='SHA256: '+'a'*64,assets=[dict(name='YiShouBao.exe')])
+        r.json.return_value=[dict(item,tag_name='v2.2.32',assets=[]),item]
+        self.assertEqual(updater.domestic_update(29,Mock(return_value=r))['number'],30)
+        self.assertIsNone(updater.domestic_update(30,Mock(return_value=r)))
+
+    def test_bad_download(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import MagicMock
+        r=MagicMock()
+        r.__enter__.return_value.iter_content.return_value=[b'wrong']
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(updater.UpdateError):
+                updater.download(dict(tag='v2.2.30',digest='a'*64),Path(d),Mock(return_value=r))
+            self.assertEqual(list(Path(d).iterdir()),[])

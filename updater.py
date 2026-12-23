@@ -5,7 +5,7 @@ import os
 import re
 import requests
 
-VERSION = '2.1'
+VERSION = '2.2'
 REPO = '285878535/yishoubao-auto-export'
 WORKFLOW = 'build-windows.yml'
 CREDENTIAL_TARGET = 'YiShouBaoExporter/GitHubUpdates'
@@ -96,3 +96,51 @@ def check_update(token, current_run=RUN_NUMBER, get=None):
                     'title': str(run.get('display_title', '新版本构建')),
                     'sha': str(run.get('head_sha', ''))[:7]}
     raise UpdateError('暂无可下载的新构建，构建产物可能已过期。')
+
+import hashlib
+import tempfile
+from pathlib import Path
+
+SITE = 'https://gitee.com/JasonXjx/yishoubaoAutoDownload'
+API = 'https://gitee.com/api/v5/repos/JasonXjx/yishoubaoAutoDownload/releases'
+
+def domestic_update(current=RUN_NUMBER, get=requests.get):
+    response = get(API, timeout=15)
+    response.raise_for_status()
+    releases = response.json()
+    if not isinstance(releases, list):
+        raise UpdateError('无法读取 Gitee 版本列表。')
+    choices = []
+    for release in releases:
+        tag = release.get('tag_name', '')
+        match = re.fullmatch(r'v\d+\.\d+\.(\d+)', tag)
+        if not match or release.get('prerelease') or int(match[1]) <= current:
+            continue
+        digest = re.search(r'SHA256: ([a-f0-9]{64})\b', release.get('body') or '')
+        if digest and any(a.get('name') == 'YiShouBao.exe' for a in release.get('assets', [])):
+            choices.append(dict(number=int(match[1]), tag=tag, digest=digest[1]))
+    return max(choices, key=lambda item:item['number'], default=None)
+
+def download(info, folder, get=requests.get):
+    tag = info['tag']
+    if not re.fullmatch(r'v\d+\.\d+\.\d+', tag):
+        raise UpdateError('版本号无效')
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f'YiShouBao-{tag}.exe'
+    digest = hashlib.sha256()
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
+        path = Path(tmp.name)
+    try:
+        with get(f'{SITE}/releases/download/{tag}/YiShouBao.exe', stream=True, timeout=45) as r, path.open('wb') as f:
+            r.raise_for_status()
+            for chunk in r.iter_content(262144):
+                if f.tell()+len(chunk)>105000000:
+                    raise UpdateError('下载文件过大')
+                digest.update(chunk)
+                f.write(chunk)
+        if digest.hexdigest()!=info['digest']:
+            raise UpdateError('下载校验失败，已丢弃文件。请稍后重试。')
+        path.replace(target)
+        return target
+    finally:
+        path.unlink(missing_ok=True)
