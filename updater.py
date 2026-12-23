@@ -100,6 +100,8 @@ def check_update(token, current_run=RUN_NUMBER, get=None):
     raise UpdateError('暂无可下载的新构建，构建产物可能已过期。')
 
 import hashlib
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -146,3 +148,35 @@ def download(info, folder, get=requests.get):
         return target
     finally:
         path.unlink(missing_ok=True)
+
+def can_self_update():
+    return os.name == 'nt' and bool(getattr(sys, 'frozen', False))
+
+def build_windows_update_script(downloaded_exe, current_exe, pid):
+    def ps_quote(value):
+        return "'" + str(value).replace("'", "''") + "'"
+    return (
+        f"$pidToWait = {int(pid)}; "
+        f"$src = {ps_quote(Path(downloaded_exe).resolve())}; "
+        f"$dst = {ps_quote(Path(current_exe).resolve())}; "
+        "for ($i = 0; $i -lt 60; $i++) { "
+        "if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break } "
+        "Start-Sleep -Milliseconds 500 }; "
+        "for ($i = 0; $i -lt 20; $i++) { "
+        "try { Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop; break } "
+        "catch { Start-Sleep -Milliseconds 500 } }; "
+        "Start-Process -FilePath $dst"
+    )
+
+def apply_windows_update(downloaded_exe, current_exe=None, pid=None, popen=subprocess.Popen):
+    if not current_exe:
+        current_exe = sys.executable
+    if pid is None:
+        pid = os.getpid()
+    script = build_windows_update_script(downloaded_exe, current_exe, pid)
+    flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) | getattr(subprocess, 'DETACHED_PROCESS', 0)
+    popen(
+        ['powershell', '-NoProfile', '-WindowStyle', 'Hidden', '-Command', script],
+        creationflags=flags,
+        close_fds=True,
+    )

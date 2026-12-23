@@ -523,6 +523,7 @@ def main():
     tk.Label(brand,text='静默保活',bg='#ECFDF5',fg='#047857',font=(UI_FONT,9),padx=8,pady=2).pack(side='left',padx=(6,0))
     update_events=queue.Queue()
     update_busy=[False]
+    pending_update=[None]
     update_status=tk.StringVar(value='检查更新')
     def check_updates(silent=False, download=None):
         if update_busy[0]:return
@@ -551,8 +552,17 @@ def main():
                             check_updates(download=info)
                     elif not item[2]:messagebox.showinfo('检查更新','暂无可下载的新版本。')
                 elif item[0]=='download':
-                    messagebox.showinfo('下载校验通过',f'已保存到 {item[1]}。请等待导出完成、退出旧版后双击新版。')
-                    open_path(item[1].parent)
+                    if updater.can_self_update():
+                        if messagebox.askyesno('下载校验通过',f'新版已下载并校验通过：\n{item[1]}\n\n是否立即退出当前程序、自动覆盖更新并重新启动？\n（当前日期设置和登录状态会自动保留）'):
+                            pending_update[0]=item[1]
+                            if runtime['checking']:
+                                status.set('新版已就绪，将在本轮检测/导出完成后自动退出并覆盖更新…')
+                        else:
+                            messagebox.showinfo('已保存新版',f'已保存到 {item[1]}，可稍后自行替换。')
+                            open_path(item[1].parent)
+                    else:
+                        messagebox.showinfo('下载校验通过',f'已保存到 {item[1]}。请等待导出完成、退出旧版后双击新版。')
+                        open_path(item[1].parent)
                 elif item[0]=='error' and not item[2]:messagebox.showerror('检查更新',item[1])
         except queue.Empty:pass
         window.after(250,poll_updates)
@@ -772,9 +782,33 @@ def main():
             action_buttons['once'].configure(state='disabled' if runtime['checking'] else 'normal')
             action_buttons['export_now'].configure(state='disabled' if runtime['checking'] else 'normal')
         action_buttons['stop'].configure(state='normal' if runtime['monitoring'] else 'disabled')
+        if pending_update[0] and not runtime['checking']:
+            target_exe=pending_update[0];pending_update[0]=None
+            try:
+                if range_mode.get()=='今日':save_setting('time_range',None)
+                else:
+                    a,b=exporter.validate_range(start_value.get().strip(),end_value.get().strip())
+                    save_setting('time_range',{'start':a.strftime('%Y/%m/%d %H:%M:%S'),'end':b.strftime('%Y/%m/%d %H:%M:%S')})
+            except Exception:pass
+            try:
+                new_low,new_high=validate_intervals(interval_min.get(),interval_max.get())
+                data=load_settings();data.update(interval_min=new_low,interval_max=new_high)
+                exporter.atomic_json(ROOT/'settings.json',data)
+            except Exception:pass
+            try:
+                updater.apply_windows_update(target_exe)
+                close()
+                return
+            except Exception as e:
+                logging.error('启动自动覆盖更新失败：%s',type(e).__name__)
+                messagebox.showerror('自动更新失败',f'无法自动替换旧版，已保存到 {target_exe}，请退出后手动替换。')
+                open_path(target_exe.parent)
         window.after(200,poll)
     def close():
         commands.put('quit');window.destroy()
     window.protocol('WM_DELETE_WINDOW',close);poll();window.mainloop()
+    worker.join(timeout=5)
+    try:lock.close()
+    except Exception:pass
 
 if __name__=='__main__':main()

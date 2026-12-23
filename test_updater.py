@@ -60,3 +60,21 @@ class DomesticTests(unittest.TestCase):
             with self.assertRaises(updater.UpdateError):
                 updater.download(dict(tag='v2.2.30',digest='a'*64),Path(d),Mock(return_value=r))
             self.assertEqual(list(Path(d).iterdir()),[])
+
+    def test_windows_self_update_script_and_invocation(self):
+        from pathlib import Path
+        script = updater.build_windows_update_script(
+            Path("/tmp/YiShouBao-v2.2.30.exe"),
+            Path("/tmp/易收宝's/YiShouBao.exe"),
+            4321,
+        )
+        self.assertIn("$pidToWait = 4321;", script)
+        self.assertIn("Move-Item -LiteralPath $src -Destination $dst -Force", script)
+        self.assertIn("Start-Process -FilePath $dst", script)
+        self.assertIn("''s", script)
+        popen = Mock()
+        updater.apply_windows_update("/tmp/new.exe", "/tmp/old.exe", pid=99, popen=popen)
+        popen.assert_called_once()
+        cmd = popen.call_args.args[0]
+        self.assertEqual(cmd[:4], ['powershell', '-NoProfile', '-WindowStyle', 'Hidden', '-Command'][:4])
+        self.assertIn("$pidToWait = 99;", cmd[-1])
