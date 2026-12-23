@@ -58,6 +58,18 @@ class CountdownTests(unittest.TestCase):
             worker.captured(object())
             parser.assert_not_called()
 
+    def test_format_data_range_and_log_classification(self):
+        now = datetime(2026, 12, 23, 14, 0, tzinfo=app.exporter.ZoneInfo('Asia/Shanghai'))
+        self.assertEqual(app.exporter.format_data_range({}, now), '2026/12/23 (今日)')
+        self.assertEqual(app.exporter.format_data_range({'time_range': {'start': '2026/12/22 00:00:00', 'end': '2026/12/22 23:59:59'}}, now), '2026/12/22 (昨日)')
+        self.assertEqual(app.exporter.format_data_range({'time_range': {'start': '2026/12/21 00:00:00', 'end': '2026/12/21 23:59:59'}}, now), '2026/12/21 (前日)')
+        self.assertEqual(app.exporter.format_data_range({'time_range': {'start': '2026/12/18 00:00:00', 'end': '2026/12/20 23:59:59'}}, now), '2026/12/18 ~ 12/20')
+
+        self.assertEqual(app.classify_log_event({'new': 2, 'result': '已导出完整列表'}), ('updated', '+2', '● 已导出完整列表'))
+        self.assertEqual(app.classify_log_event({'new': '—', 'result': '建立基准，已导出完整列表'}), ('updated', '—', '● 建立基准，已导出完整列表'))
+        self.assertEqual(app.classify_log_event({'new': 0, 'result': '无新增，无需导出'}), ('idle', '0', '无新增，无需导出'))
+        self.assertEqual(app.classify_log_event({'new': '—', 'result': '检查失败：Timeout'}), ('error', '—', '✕ 检查失败：Timeout'))
+
 
 if __name__ == '__main__':
     unittest.main()

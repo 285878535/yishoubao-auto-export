@@ -218,7 +218,9 @@ class Worker(threading.Thread):
         self.publish_state()
     def report(self,data):
         data=dict(data);data['kind']='log'
-        data['time']=exporter.datetime.now(exporter.ZoneInfo('Asia/Shanghai')).strftime('%Y/%m/%d %H:%M:%S')
+        now=exporter.datetime.now(exporter.ZoneInfo('Asia/Shanghai'))
+        data['time']=now.strftime('%Y/%m/%d %H:%M:%S')
+        data.setdefault('data_range',exporter.format_data_range({'time_range':self.time_range},now))
         self.events.put(data)
     def captured(self,response):
         try:
@@ -452,6 +454,18 @@ def countdown_text(monitoring,checking,deadline,now=None):
     hours,seconds=divmod(remaining,3600);minutes,seconds=divmod(seconds,60)
     return f'{hours:02d}:{minutes:02d}:{seconds:02d}'
 
+def classify_log_event(event):
+    new_val=event.get('new')
+    result=str(event.get('result',''))
+    if '失败' in result or '暂停' in result:
+        return 'error', str(new_val), '✕ '+result
+    has_new=isinstance(new_val,int) and new_val>0
+    exported='已导出' in result or '已立即导出' in result
+    if has_new or exported:
+        new_text=f'+{new_val}' if has_new else str(new_val)
+        return 'updated', new_text, '● '+result
+    return 'idle', str(new_val), result
+
 def main():
     lock=open(ROOT/'窗口锁','a+b')
     if os.name=='nt':
@@ -467,8 +481,8 @@ def main():
             messagebox.showinfo('易收宝导出','程序已经打开，请使用现有窗口。');return
     logging.basicConfig(filename=ROOT/'运行日志.log',level=logging.INFO,encoding='utf-8',format='%(asctime)s %(levelname)s %(message)s')
     window=tk.Tk();window.title('易收宝自动导出 v'+updater.VERSION)
-    window.geometry(f'1000x{min(840,max(720,window.winfo_screenheight()-80))}');window.minsize(940,700)
-    bg='#F3F6FB';ink='#0F172A';muted='#64748B';blue='#2563EB';white='#FFFFFF';border='#E2E8F0';soft='#F8FAFC'
+    window.geometry(f'1080x{min(860,max(740,window.winfo_screenheight()-80))}');window.minsize(1000,720)
+    bg='#F1F5F9';ink='#0F172A';muted='#64748B';blue='#2563EB';white='#FFFFFF';border='#E2E8F0';soft='#F8FAFC'
     window.configure(bg=bg)
     style=ttk.Style(window);style.theme_use('clam')
     style.configure('.',font=(UI_FONT,10),background=bg,foreground=ink)
@@ -492,9 +506,9 @@ def main():
     style.configure('TSpinbox',padding=(5,4),fieldbackground=white,bordercolor=border,lightcolor=border,darkcolor=border)
     style.configure('TCombobox',padding=(6,4),fieldbackground=white,bordercolor=border,lightcolor=border,darkcolor=border)
     style.map('TCombobox',fieldbackground=[('readonly',white)],selectbackground=[('readonly',white)],selectforeground=[('readonly',ink)])
-    style.configure('Treeview',background=white,fieldbackground=white,foreground=ink,rowheight=30,borderwidth=0,relief='flat')
-    style.configure('Treeview.Heading',background=soft,foreground=muted,font=(UI_FONT,9,'bold'),padding=(8,7),relief='flat')
-    style.map('Treeview',background=[('selected','#DBEAFE')],foreground=[('selected',ink)])
+    style.configure('Treeview',background=white,fieldbackground=white,foreground=ink,rowheight=32,borderwidth=0,relief='flat')
+    style.configure('Treeview.Heading',background=soft,foreground='#475569',font=(UI_FONT,9,'bold'),padding=(10,8),relief='flat')
+    style.map('Treeview',background=[('selected','#BFDBFE')],foreground=[('selected',ink)])
     def make_card(parent,padx=18,pady=14):
         outer=tk.Frame(parent,bg=white,highlightbackground=border,highlightthickness=1,bd=0)
         inner=ttk.Frame(outer,style='Card.TFrame',padding=(padx,pady))
@@ -506,6 +520,7 @@ def main():
     tk.Frame(brand,bg=blue,width=5,height=24).pack(side='left',padx=(0,10))
     ttk.Label(brand,text='易收宝自动导出',style='Title.TLabel').pack(side='left')
     tk.Label(brand,text='v'+updater.VERSION+' · 北京时间',bg='#E2E8F0',fg='#334155',font=(UI_FONT,9),padx=8,pady=2).pack(side='left',padx=(10,0))
+    tk.Label(brand,text='静默保活',bg='#ECFDF5',fg='#047857',font=(UI_FONT,9),padx=8,pady=2).pack(side='left',padx=(6,0))
     update_events=queue.Queue()
     update_busy=[False]
     update_status=tk.StringVar(value='检查更新')
@@ -549,26 +564,29 @@ def main():
     now_cn=exporter.datetime.now(exporter.ZoneInfo('Asia/Shanghai'))
     today=now_cn.strftime('%Y/%m/%d')
     yesterday=(now_cn-timedelta(days=1)).strftime('%Y/%m/%d')
+    day_before=(now_cn-timedelta(days=2)).strftime('%Y/%m/%d')
     active_range_text=tk.StringVar(value='当前范围：'+(selected['start']+' 至 '+selected['end'] if selected else '今日（跨天自动更新）'))
     hero_outer,hero=make_card(panel,padx=20,pady=15);hero_outer.pack(fill='x',pady=(0,12))
     hero_top=ttk.Frame(hero,style='Card.TFrame');hero_top.pack(fill='x')
     hero_top.columnconfigure(0,weight=1);hero_top.columnconfigure(1,weight=0)
     left_info=ttk.Frame(hero_top,style='Card.TFrame');left_info.grid(row=0,column=0,sticky='nw')
-    state_row=ttk.Frame(left_info,style='Card.TFrame');state_row.pack(anchor='w')
-    lamp=tk.Canvas(state_row,width=24,height=24,bg=white,highlightthickness=0)
-    lamp.pack(side='left',padx=(0,8));halo=lamp.create_oval(1,1,23,23,fill='#FEE2E2',outline='');dot=lamp.create_oval(6,6,18,18,fill='#DC2626',outline='')
+    state_pill=tk.Frame(left_info,bg='#FEF2F2',padx=10,pady=5)
+    state_pill.pack(anchor='w')
+    lamp=tk.Canvas(state_pill,width=20,height=20,bg='#FEF2F2',highlightthickness=0)
+    lamp.pack(side='left',padx=(0,7));halo=lamp.create_oval(1,1,19,19,fill='#FEE2E2',outline='');dot=lamp.create_oval(5,5,15,15,fill='#DC2626',outline='')
     run_label=tk.StringVar(value='已停止')
-    run_text=tk.Label(state_row,textvariable=run_label,bg=white,fg='#B42318',font=(UI_FONT,15,'bold'));run_text.pack(side='left')
+    run_text=tk.Label(state_pill,textvariable=run_label,bg='#FEF2F2',fg='#B42318',font=(UI_FONT,14,'bold'));run_text.pack(side='left')
     auth_label=tk.StringVar(value='未登录 · 请先登录并查询交易明细')
-    tk.Label(left_info,textvariable=auth_label,bg=white,fg=muted,font=(UI_FONT,10)).pack(anchor='w',pady=(6,0))
-    tk.Label(left_info,textvariable=active_range_text,bg='#EFF6FF',fg='#1E40AF',font=(UI_FONT,9),padx=8,pady=3).pack(anchor='w',pady=(8,0))
-    timer_box=ttk.Frame(hero_top,style='Card.TFrame');timer_box.grid(row=0,column=1,padx=(24,0),sticky='ne')
-    tk.Label(timer_box,text='距离下次自动检测',bg=white,fg=muted,font=(UI_FONT,9)).pack(anchor='e')
+    tk.Label(left_info,textvariable=auth_label,bg=white,fg=muted,font=(UI_FONT,10)).pack(anchor='w',pady=(8,0))
+    tk.Label(left_info,textvariable=active_range_text,bg='#EFF6FF',fg='#1D4ED8',font=(UI_FONT,9),padx=10,pady=4).pack(anchor='w',pady=(8,0))
+    timer_card=tk.Frame(hero_top,bg=soft,highlightbackground=border,highlightthickness=1,padx=18,pady=10)
+    timer_card.grid(row=0,column=1,padx=(24,0),sticky='ne')
+    tk.Label(timer_card,text='距离下次自动检测',bg=soft,fg=muted,font=(UI_FONT,9)).pack(anchor='e')
     timer=tk.StringVar(value='--:--:--')
-    timer_label=tk.Label(timer_box,textvariable=timer,bg=white,fg='#94A3B8',font=(MONO_FONT,34,'bold'));timer_label.pack(anchor='e')
+    timer_label=tk.Label(timer_card,textvariable=timer,bg=soft,fg='#94A3B8',font=(MONO_FONT,32,'bold'));timer_label.pack(anchor='e')
     next_time=tk.StringVar(value='停止状态，不会自动检测')
-    tk.Label(timer_box,textvariable=next_time,bg=white,fg=muted,font=(UI_FONT,9)).pack(anchor='e',pady=(2,0))
-    tk.Frame(hero,bg='#EEF2F7',height=1).pack(fill='x',pady=(12,10))
+    tk.Label(timer_card,textvariable=next_time,bg=soft,fg=muted,font=(UI_FONT,9)).pack(anchor='e',pady=(2,0))
+    tk.Frame(hero,bg='#EEF2F7',height=1).pack(fill='x',pady=(14,10))
     buttons=ttk.Frame(hero,style='Card.TFrame');buttons.pack(fill='x')
     runtime={'monitoring':False,'checking':False,'deadline':None,'next_display':'—','logged_in':False,'restoring':False}
     cfg_outer,cfg_card=make_card(panel,padx=18,pady=12);cfg_outer.pack(fill='x',pady=(0,10))
@@ -576,22 +594,20 @@ def main():
     ttk.Label(cfg_head,text='检测范围与频率',style='CardTitle.TLabel').pack(side='left')
     ttk.Label(cfg_head,text='开始监测、立即检查或立即导出时会自动应用当前设置',style='CardMuted.TLabel').pack(side='right')
     is_yesterday=bool(selected and selected.get('start')==yesterday+' 00:00:00' and selected.get('end')==yesterday+' 23:59:59')
-    range_mode=tk.StringVar(value='昨日' if is_yesterday else ('自选时间' if selected else '今日'))
+    is_day_before=bool(selected and selected.get('start')==day_before+' 00:00:00' and selected.get('end')==day_before+' 23:59:59')
+    range_mode=tk.StringVar(value='昨日' if is_yesterday else ('前日' if is_day_before else ('自选时间' if selected else '今日')))
     start_value=tk.StringVar(value=selected['start'] if selected else today+' 00:00:00')
     end_value=tk.StringVar(value=selected['end'] if selected else today+' 23:59:59')
     range_row=ttk.Frame(cfg_card,style='Card.TFrame');range_row.pack(fill='x',pady=(0,8))
     ttk.Label(range_row,text='交易时间',style='Card.TLabel',width=8).pack(side='left')
-    mode_box=ttk.Combobox(range_row,textvariable=range_mode,values=['今日','昨日','自选时间'],state='readonly',width=9)
+    mode_box=ttk.Combobox(range_row,textvariable=range_mode,values=['今日','昨日','前日','自选时间'],state='readonly',width=9)
     mode_box.pack(side='left',padx=(4,10))
     def on_mode_change(_event=None):
         mode=range_mode.get()
         now_dt=exporter.datetime.now(exporter.ZoneInfo('Asia/Shanghai'))
-        if mode=='今日':
-            d=now_dt.strftime('%Y/%m/%d')
-            start_value.set(d+' 00:00:00');end_value.set(d+' 23:59:59')
-            save_range(True)
-        elif mode=='昨日':
-            d=(now_dt-timedelta(days=1)).strftime('%Y/%m/%d')
+        offsets={'今日':0,'昨日':1,'前日':2}
+        if mode in offsets:
+            d=(now_dt-timedelta(days=offsets[mode])).strftime('%Y/%m/%d')
             start_value.set(d+' 00:00:00');end_value.set(d+' 23:59:59')
             save_range(True)
     mode_box.bind('<<ComboboxSelected>>',on_mode_change)
@@ -674,23 +690,35 @@ def main():
     def open_folder():
         EXPORTS.mkdir(parents=True,exist_ok=True);open_path(EXPORTS)
     ttk.Button(buttons,text='打开导出目录',style='Soft.TButton',command=open_folder).pack(side='right')
-    status_outer=tk.Frame(panel,bg=white,highlightbackground=border,highlightthickness=1,bd=0)
+    status_outer=tk.Frame(panel,bg='#EFF6FF',highlightbackground='#BFDBFE',highlightthickness=1,bd=0)
     status_outer.pack(fill='x',pady=(0,10))
     tk.Frame(status_outer,bg=blue,width=4).pack(side='left',fill='y')
     status=tk.StringVar(value='先点击“登录”。无需复制 Cookie 或会话值。')
-    tk.Label(status_outer,textvariable=status,bg=white,fg=ink,font=(UI_FONT,9),wraplength=910,justify='left',padx=12,pady=8).pack(side='left',fill='x',expand=True)
+    tk.Label(status_outer,textvariable=status,bg='#EFF6FF',fg='#1E3A8A',font=(UI_FONT,9),wraplength=980,justify='left',padx=12,pady=8).pack(side='left',fill='x',expand=True)
     log_outer,log_card=make_card(panel,padx=14,pady=12);log_outer.pack(fill='both',expand=True)
     log_header=ttk.Frame(log_card,style='Card.TFrame');log_header.pack(fill='x',pady=(0,8))
     ttk.Label(log_header,text='检测记录',style='CardTitle.TLabel').pack(side='left')
+    legend=ttk.Frame(log_header,style='Card.TFrame');legend.pack(side='left',padx=(14,0))
+    tk.Label(legend,text='● 有更新 / 已导出',bg='#DCFCE7',fg='#166534',font=(UI_FONT,8,'bold'),padx=7,pady=1).pack(side='left',padx=(0,6))
+    tk.Label(legend,text='✕ 异常 / 暂停',bg='#FEE2E2',fg='#B91C1C',font=(UI_FONT,8),padx=7,pady=1).pack(side='left')
     ttk.Label(log_header,text='点击任意记录打开对应文件夹',style='CardMuted.TLabel').pack(side='right')
     log_frame=ttk.Frame(log_card,style='Card.TFrame');log_frame.pack(fill='both',expand=True)
-    logs=ttk.Treeview(log_frame,columns=('time','total','new','result'),show='headings',height=6,selectmode='browse')
-    for key,label,width in [('time','检查时间',175),('total','数据量',75),('new','新增',70),('result','结果',360)]:
-        logs.heading(key,text=label);logs.column(key,width=width,anchor='w' if key in ('time','result') else 'center',stretch=key=='result')
+    logs=ttk.Treeview(log_frame,columns=('time','data_range','total','new','result'),show='headings',height=7,selectmode='browse')
+    for key,label,width,anchor in [
+        ('time','检查时间',160,'w'),
+        ('data_range','数据日期',185,'w'),
+        ('total','数据量',72,'center'),
+        ('new','新增',76,'center'),
+        ('result','结果',360,'w'),
+    ]:
+        logs.heading(key,text=label,anchor=anchor)
+        logs.column(key,width=width,minwidth=60,anchor=anchor,stretch=key=='result')
     scrollbar=ttk.Scrollbar(log_frame,orient='vertical',command=logs.yview)
-    horizontal=ttk.Scrollbar(log_frame,orient='horizontal',command=logs.xview)
-    logs.configure(yscrollcommand=scrollbar.set,xscrollcommand=horizontal.set);scrollbar.pack(side='right',fill='y');horizontal.pack(side='bottom',fill='x');logs.pack(side='left',fill='both',expand=True)
-    logs.tag_configure('even',background='#F8FAFD')
+    logs.configure(yscrollcommand=scrollbar.set);scrollbar.pack(side='right',fill='y');logs.pack(side='left',fill='both',expand=True)
+    logs.tag_configure('idle_odd',background=white,foreground='#64748B',font=(UI_FONT,10))
+    logs.tag_configure('idle_even',background='#F8FAFC',foreground='#64748B',font=(UI_FONT,10))
+    logs.tag_configure('updated',background='#DCFCE7',foreground='#166534',font=(UI_FONT,10,'bold'))
+    logs.tag_configure('error',background='#FEE2E2',foreground='#B91C1C',font=(UI_FONT,10,'bold'))
     log_targets={}
     def open_log_directory(event):
         iid=logs.identify_row(event.y)
@@ -716,21 +744,28 @@ def main():
                 elif isinstance(event,dict) and event.get('kind')=='state':
                     runtime.update(event)
                 elif isinstance(event,dict) and event.get('kind')=='log':
-                    iid=logs.insert('',0,values=(event['time'],event['total'],event['new'],event['result']),tags=('even',) if len(log_targets)%2==0 else ())
+                    kind,new_text,result_text=classify_log_event(event)
+                    tag=kind if kind in ('updated','error') else ('idle_even' if len(log_targets)%2==0 else 'idle_odd')
+                    iid=logs.insert('',0,values=(event['time'],event.get('data_range','—'),event['total'],new_text,result_text),tags=(tag,))
                     log_targets[iid]=event['directory']
                     children=logs.get_children()
                     for old in children[500:]:logs.delete(old);log_targets.pop(old,None)
                 else:status.set(str(event)[:240])
         except queue.Empty:pass
         active=runtime['monitoring'] or runtime['checking']
-        color='#15803D' if active else '#B42318'
-        lamp.itemconfigure(halo,fill='#DCFCE7' if active else '#FEE2E2');lamp.itemconfigure(dot,fill='#16A34A' if active else '#DC2626')
-        run_text.configure(fg=color)
+        if runtime['checking']:
+            pill_bg,halo_bg,dot_bg,fg='#EFF6FF','#DBEAFE',blue,'#1D4ED8'
+        elif runtime['monitoring']:
+            pill_bg,halo_bg,dot_bg,fg='#ECFDF5','#DCFCE7','#16A34A','#15803D'
+        else:
+            pill_bg,halo_bg,dot_bg,fg='#FEF2F2','#FEE2E2','#DC2626','#B42318'
+        state_pill.configure(bg=pill_bg);lamp.configure(bg=pill_bg);run_text.configure(bg=pill_bg,fg=fg)
+        lamp.itemconfigure(halo,fill=halo_bg);lamp.itemconfigure(dot,fill=dot_bg)
         run_label.set('正在检测' if runtime['checking'] else ('运行中' if runtime['monitoring'] else '已停止'))
         auth_label.set('正在检查上次登录状态…' if runtime['restoring'] else ('已登录 · 会话有效' if runtime['logged_in'] else '未登录或已退出 · 自动检测已停止'))
         action_buttons['login'].configure(text='正在验证登录…' if runtime['restoring'] else ('已登录' if runtime['logged_in'] else '登录 / 重新登录'),state='disabled' if runtime['restoring'] else 'normal')
         timer.set(countdown_text(runtime['monitoring'],runtime['checking'],runtime['deadline']))
-        timer_label.configure(fg=blue if active else '#94A3B8',font=(UI_FONT,26,'bold') if runtime['checking'] else (MONO_FONT,34,'bold'))
+        timer_label.configure(fg=blue if active else '#94A3B8',font=(UI_FONT,24,'bold') if runtime['checking'] else (MONO_FONT,32,'bold'))
         next_time.set('本轮检测完成后计算下一次时间' if runtime['checking'] else ('下次检测：'+runtime['next_display'] if runtime['monitoring'] else '停止状态，不会自动检测'))
         if runtime['logged_in']:
             action_buttons['start'].configure(state='disabled' if runtime['monitoring'] or runtime['checking'] else 'normal')

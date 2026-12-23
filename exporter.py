@@ -63,6 +63,22 @@ def validate_range(start,end):
     if a>b:raise ValueError('开始时间不能晚于结束时间')
     return a,b
 
+def format_data_range(config, now=None):
+    now=now or datetime.now(ZoneInfo('Asia/Shanghai'))
+    selected=config.get('time_range')
+    if not selected:
+        return now.strftime('%Y/%m/%d')+' (今日)'
+    start,end=validate_range(selected['start'],selected['end'])
+    today=now.date()
+    if start.date()==end.date() and start.strftime('%H:%M:%S')=='00:00:00' and end.strftime('%H:%M:%S')=='23:59:59':
+        suffix={0:' (今日)',1:' (昨日)',2:' (前日)'}.get((today-start.date()).days,'')
+        return start.strftime('%Y/%m/%d')+suffix
+    if start.strftime('%H:%M:%S')=='00:00:00' and end.strftime('%H:%M:%S')=='23:59:59':
+        return f"{start.strftime('%Y/%m/%d')} ~ {end.strftime('%m/%d')}"
+    if start.date()==end.date():
+        return f"{start.strftime('%Y/%m/%d %H:%M')} ~ {end.strftime('%H:%M')}"
+    return f"{start.strftime('%m/%d %H:%M')} ~ {end.strftime('%m/%d %H:%M')}"
+
 def query_scope(params):
     """仅保留实际筛选条件；空值和无序多选项统一表示。"""
     ignored={'startDateTime','endDateTime','timeValue','sumTimeType','desc','orderBy','selectFlag','outTradeIdList'}
@@ -222,10 +238,11 @@ def run_once(config, client=None, on_report=None):
     checked_new=len(ids-previous_check)
     folder_name=day if not config.get('time_range') else params['startDateTime']+'_'+params['endDateTime']
     folder=ROOT/config.get('output_dir','exports')/folder_name
+    data_range=format_data_range(config,now)
     if not ids or (state.get('range_key')==range_key and not ids-previous):
         state.update(day=day,range_key=range_key,scope_key=scope_key,checked_ids=sorted(ids))
         atomic_json(state_path,state)
-        if on_report:on_report({'total':len(ids),'new':checked_new if has_baseline else '—','result':'无新增，无需导出' if has_baseline else '建立首次基准，当前无交易','directory':str(folder)})
+        if on_report:on_report({'data_range':data_range,'total':len(ids),'new':checked_new if has_baseline else '—','result':'无新增，无需导出' if has_baseline else '建立首次基准，当前无交易','directory':str(folder)})
         logging.info('无新增交易，当天共%d条',len(ids));return '没有新增交易'
     # 与网页“全选所有”一致：False 表示排除空列表，即导出所有匹配记录。
     export_params=copy.deepcopy(params);export_params.update(selectFlag=False,outTradeIdList=[])
@@ -237,7 +254,7 @@ def run_once(config, client=None, on_report=None):
     target=folder/('交易明细-'+now.strftime('%Y%m%d-%H%M%S')+'.xlsx')
     saved_ids=make_workbook(rows,target,orig_map,note_map)
     atomic_json(state_path,{'day':day,'range_key':range_key,'scope_key':scope_key,'ids':sorted(saved_ids),'checked_ids':sorted(saved_ids),'last_export':str(target),'exported_at':now.isoformat()})
-    if on_report:on_report({'total':len(rows),'new':len(saved_ids-previous_check) if has_baseline else '—','result':'已导出完整列表' if has_baseline else '建立基准，已导出完整列表','directory':str(folder)})
+    if on_report:on_report({'data_range':data_range,'total':len(rows),'new':len(saved_ids-previous_check) if has_baseline else '—','result':'已导出完整列表' if has_baseline else '建立基准，已导出完整列表','directory':str(folder)})
     logging.info('已导出%d条完整记录：%s',len(rows),target.name)
     return f'已导出{len(rows)}条：{target}'
 
@@ -256,8 +273,9 @@ def export_now(config, client=None, on_report=None):
     ids=list_all(client,config,params,orig_map,note_map)
     folder_name=day if not config.get('time_range') else params['startDateTime']+'_'+params['endDateTime']
     folder=ROOT/config.get('output_dir','exports')/folder_name
+    data_range=format_data_range(config,now)
     if not ids:
-        if on_report:on_report({'total':0,'new':'—','result':'所选时间范围无交易','directory':str(folder)})
+        if on_report:on_report({'data_range':data_range,'total':0,'new':'—','result':'所选时间范围无交易','directory':str(folder)})
         logging.info('立即导出：所选时间范围无交易')
         return '所选时间范围无交易'
     export_params=copy.deepcopy(params);export_params.update(selectFlag=False,outTradeIdList=[])
@@ -268,7 +286,7 @@ def export_now(config, client=None, on_report=None):
     folder.mkdir(parents=True,exist_ok=True)
     target=folder/('交易明细-'+now.strftime('%Y%m%d-%H%M%S')+'.xlsx')
     make_workbook(rows,target,orig_map,note_map)
-    if on_report:on_report({'total':len(rows),'new':'—','result':'已立即导出完整列表','directory':str(folder)})
+    if on_report:on_report({'data_range':data_range,'total':len(rows),'new':'—','result':'已立即导出完整列表','directory':str(folder)})
     logging.info('已立即导出%d条完整记录：%s',len(rows),target.name)
     return f'已立即导出{len(rows)}条：{target}'
 
