@@ -82,6 +82,9 @@ def launch_browser_context(p, profile_dir, headless=False):
     last_error = None
     for channel in channels:
         kwargs = {'headless': headless}
+        if not headless:
+            kwargs['no_viewport'] = True
+            kwargs['args'] = ['--start-maximized', '--window-size=1440,900']
         if channel:
             kwargs['channel'] = channel
         try:

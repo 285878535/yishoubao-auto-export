@@ -110,7 +110,10 @@ class SessionRestoreTests(unittest.TestCase):
         self.worker.open_login(self.browser)
         old_ctx.close.assert_called_once()
         self.assertFalse(self.worker.headless)
-        self.assertFalse(self.browser.chromium.launch_persistent_context.call_args.kwargs['headless'])
+        call_kwargs=self.browser.chromium.launch_persistent_context.call_args.kwargs
+        self.assertFalse(call_kwargs['headless'])
+        self.assertTrue(call_kwargs['no_viewport'])
+        self.assertIn('--start-maximized',call_kwargs['args'])
 
 
 if __name__=='__main__':unittest.main()
